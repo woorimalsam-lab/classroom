@@ -55,7 +55,8 @@ function applyTheme(dark) {
 
 // ---------- 탭 ----------
 function initTabs() {
-  document.querySelectorAll(".navbtn").forEach((btn) => {
+  // 링크형 메뉴(📚 우리 반 책장)는 다른 페이지로 가므로 화면 전환에서 제외
+  document.querySelectorAll(".navbtn[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => showView(btn.dataset.view));
   });
 }

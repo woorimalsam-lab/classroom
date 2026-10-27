@@ -93,6 +93,7 @@ body {
 .navbtn .navicon { font-size: 1.15rem; }
 .navbtn.active { color: var(--primary); background: var(--primary-soft); font-weight: 700; }
 .navbtn:hover { background: var(--primary-soft); }
+a.navbtn { text-decoration: none; line-height: normal; }
 
 /* ---------- 메인/패널 ---------- */
 .main { max-width: 860px; margin: 0 auto; padding: 18px 14px 60px; }

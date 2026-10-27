@@ -53,6 +53,7 @@
 ## 파일 구성
 
 - `index.html` / `style.css` / `app.js` — 게시판 본체 (정적 사이트, GitHub Pages 배포)
+- `bookshelf/` — 우리 반 책장 (10월 활동 책 템플릿). 게시판 메뉴의 📚 **우리 반 책장**에서 열림. 책은 각 브라우저에 저장되고, 💾 내보내기(.json)로 다른 기기에 옮길 수 있음
 - `config.js` — Firebase 설정, 교사 이메일, NEIS 학교 코드
 - `firestore.rules` — Firebase 콘솔에 붙여넣는 보안 규칙 (배포 파일 아님)
 
