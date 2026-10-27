@@ -292,7 +292,6 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 0.85rem; col
 .check-btn.done { background: var(--ok); border-color: var(--ok); color: #fff; font-weight: 800; }
 .check-btn[disabled] { cursor: default; }
 .check-memo { min-width: 120px; padding: 5px 9px; font-size: 0.85rem; }
-.check-memo-view { font-size: 0.85rem; color: var(--muted); }
 
 .import-result {
   font-size: 0.85rem; padding: 9px 13px; border-radius: 10px; font-weight: 600;

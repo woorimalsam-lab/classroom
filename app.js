@@ -97,16 +97,17 @@ async function initFirebase() {
     if (isTeacher) {
       subscribeSecrets();
       subscribeSurveyResponses();
+      setupTeacherClassData();
     } else {
       if (secretsUnsub) { secretsUnsub(); secretsUnsub = null; }
       if (surveyRespUnsub) { surveyRespUnsub(); surveyRespUnsub = null; surveyResponses = []; }
+      teardownTeacherData();
     }
   });
 
   subscribeNotices();
-  subscribeAttendance();
+  subscribeClassData();
   subscribeClassEvents();
-  subscribeRoster();
   subscribeSurveys();
 }
 
@@ -118,11 +119,14 @@ function updateTeacherUI() {
   $("event-add-btn").classList.toggle("hidden", !isTeacher);
   $("roster-edit-btn").classList.toggle("hidden", !isTeacher);
   $("check-add-btn").classList.toggle("hidden", !isTeacher);
+  $("classlink-btn-roster").classList.toggle("hidden", !isTeacher);
+  $("classlink-btn-att").classList.toggle("hidden", !isTeacher);
   $("survey-add-btn").classList.toggle("hidden", !isTeacher);
   $("secret-teacher").classList.toggle("hidden", !isTeacher);
   $("secret-student").classList.toggle("hidden", isTeacher);
   renderNotices();
-  renderRoster();
+  applyRoster();
+  renderAttendance();
   renderSurveys();
   if (calLoaded) renderCalendar();
 }
@@ -142,6 +146,216 @@ async function login() {
       toast("로그인에 실패했습니다");
     }
   }
+}
+
+// ============================================================
+//  우리 반 전용 공간 — 출결·명렬표 개인정보 보호
+//  - 반 전용: classboard_class/{학급코드}_attendance | _roster | _checklists
+//    학급 코드를 아는 사람만 읽을 수 있음(규칙에서 목록 조회 차단). 이름은 가린 형태(김*수)
+//  - 교사 전용: classboard_teacher/settings {classKey} · roster {students: 실명}
+//               · checklist_memos {memos: {항목id: {번호: 비고}}}
+//  - 학생은 선생님이 나눠준 학급 링크(…/#k=코드)로 한 번 접속하면 이 기기에 코드가 저장됨
+// ============================================================
+const CLASS_KEY_STORE = "classboard.classKey";
+const CLASS_DOCS = ["attendance", "roster", "checklists"];
+let classKey = readStoredClassKey();
+let classUnsubs = [];
+let teacherUnsubs = [];
+
+function readStoredClassKey() {
+  try { return localStorage.getItem(CLASS_KEY_STORE); } catch { return null; }
+}
+function storeClassKey(k) {
+  try { localStorage.setItem(CLASS_KEY_STORE, k); } catch { /* 저장 불가 환경 */ }
+}
+// 학급 링크로 들어오면 코드를 이 기기에 저장하고 주소창에서는 지움
+function captureClassKeyFromUrl() {
+  const m = /[#&]k=([A-Za-z0-9_-]{16,64})/.exec(location.hash);
+  if (!m) return false;
+  classKey = m[1];
+  storeClassKey(classKey);
+  history.replaceState(null, "", location.pathname + location.search);
+  toast("우리 반 학급 링크가 이 기기에 저장되었습니다 🔒");
+  return true;
+}
+function newClassKey() {
+  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => abc[b & 63]).join("");
+}
+const classDoc = (name, key = classKey) => fb.fs.doc(fb.db, "classboard_class", `${key}_${name}`);
+const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", name);
+
+// 학생 화면용 이름 가리기: ○○ → 김*수, 이수 → 이*, 남궁민수 → 남**수 ("(명단 외)" 같은 안내는 그대로)
+function maskName(name) {
+  const s = String(name ?? "").trim();
+  if (/^\(.*\)$/.test(s)) return s;
+  const ch = Array.from(s);
+  if (ch.length <= 1) return s;
+  if (ch.length === 2) return `${ch[0]}*`;
+  return ch[0] + "*".repeat(ch.length - 2) + ch[ch.length - 1];
+}
+const maskStudents = (students) => students.map((s) => ({ no: s.no, name: maskName(s.name) }));
+function maskAttendance(data) {
+  const days = {};
+  for (const [date, classes] of Object.entries(data.days || {})) {
+    days[date] = {};
+    for (const [k, list] of Object.entries(classes)) {
+      days[date][k] = list.map((r) => ({ ...r, name: maskName(r.name) }));
+    }
+  }
+  return { ...data, days };
+}
+
+function subscribeClassData() {
+  classUnsubs.forEach((u) => u());
+  classUnsubs = [];
+  if (!classKey) {
+    attData = null;
+    rosterMasked = [];
+    checklists = [];
+    renderAttendance();
+    applyRoster();
+    return;
+  }
+  classUnsubs = [subscribeAttendance(), ...subscribeRoster()];
+}
+
+// 교사 로그인: 학급 코드 확인(없으면 생성) → 예전 공개 문서 이전 → 실명 명단·비고 구독
+async function setupTeacherClassData() {
+  try {
+    const { getDoc, setDoc } = fb.fs;
+    const snap = await getDoc(teacherDoc("settings"));
+    let key = snap.exists() ? snap.data().classKey : null;
+    if (!key) {
+      key = newClassKey();
+      await setDoc(teacherDoc("settings"), { classKey: key, createdAt: new Date().toISOString() }, { merge: true });
+    }
+    if (key !== classKey) {
+      classKey = key;
+      storeClassKey(key);
+      subscribeClassData();
+    }
+    await migrateLegacyClassData();
+  } catch (e) {
+    console.error("우리 반 전용 공간 준비 실패", e);
+    toast("우리 반 전용 공간을 열 수 없습니다 — README의 새 보안 규칙을 Firebase에 적용해 주세요", 7000);
+    return;
+  }
+  subscribeTeacherData();
+}
+
+function subscribeTeacherData() {
+  teacherUnsubs.forEach((u) => u());
+  const { onSnapshot } = fb.fs;
+  teacherUnsubs = [
+    onSnapshot(teacherDoc("roster"),
+      (snap) => {
+        rosterFull = (snap.exists() && Array.isArray(snap.data().students)) ? snap.data().students : null;
+        applyRoster();
+      },
+      (err) => console.error("실명 명단 불러오기 실패", err)),
+    onSnapshot(teacherDoc("checklist_memos"),
+      (snap) => {
+        checklistMemos = (snap.exists() && snap.data().memos) || {};
+        renderRoster();
+      },
+      (err) => console.error("비고 불러오기 실패", err)),
+  ];
+}
+function teardownTeacherData() {
+  teacherUnsubs.forEach((u) => u());
+  teacherUnsubs = [];
+  rosterFull = null;
+  checklistMemos = {};
+  applyRoster();
+}
+
+// 예전 공개 문서(classboard/attendance·roster·checklists)를 우리 반 전용 공간으로 옮기고 삭제
+async function migrateLegacyClassData() {
+  const { doc, getDoc, setDoc, deleteDoc } = fb.fs;
+  const olds = await Promise.all(CLASS_DOCS.map((id) => getDoc(doc(fb.db, "classboard", id))));
+  if (!olds.some((s) => s.exists())) return;
+  const [att, ros, chk] = olds;
+  const now = new Date().toISOString();
+
+  // 명단·제출 항목은 새 공간에 이미 있으면 그쪽이 최신
+  if (ros.exists() && !(await getDoc(teacherDoc("roster"))).exists()) {
+    const students = ros.data().students || [];
+    await setDoc(teacherDoc("roster"), { students, updatedAt: now });
+    await setDoc(classDoc("roster"), { students: maskStudents(students), updatedAt: now });
+  }
+  if (chk.exists() && !(await getDoc(classDoc("checklists"))).exists()) {
+    const memos = {};
+    const items = (chk.data().items || []).map((it) => {
+      const checks = {};
+      for (const [no, r] of Object.entries(it.checks || {})) {
+        if (r?.c) checks[no] = { c: true };
+        if (r?.m) (memos[it.id] ||= {})[no] = r.m;
+      }
+      return { ...it, checks };
+    });
+    await setDoc(teacherDoc("checklist_memos"), { memos, updatedAt: now });
+    await setDoc(classDoc("checklists"), { items, updatedAt: now });
+  }
+  // 출결은 우리말샘 핀 예전 버전이 다시 발행했을 수 있으므로 더 최신일 때만 덮어씀
+  if (att.exists()) {
+    const cur = await getDoc(classDoc("attendance"));
+    if (!cur.exists() || (att.data().updatedAt || "") > (cur.data().updatedAt || "")) {
+      await setDoc(classDoc("attendance"), maskAttendance(att.data()));
+    }
+  }
+  await Promise.all(olds.filter((s) => s.exists()).map((s) => deleteDoc(s.ref)));
+  toast("출결·명렬표를 우리 반 전용 공간으로 옮겼습니다 🔒", 5000);
+}
+
+// ---- 교사: 학생용 학급 링크 ----
+const classLink = () => `${location.origin}${location.pathname}#k=${classKey}`;
+
+async function openClassLinkModal() {
+  if (!classKey) { toast("학급 코드를 아직 불러오지 못했습니다"); return; }
+  $("classlink-url").value = classLink();
+  $("classlink-qr").innerHTML = "";
+  $("classlink-modal").classList.remove("hidden");
+  try { await ensureQRLib(); } catch (e) { toast(e.message); return; }
+  new QRCode($("classlink-qr"), { text: classLink(), width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+}
+async function copyClassLink() {
+  try {
+    await navigator.clipboard.writeText(classLink());
+    toast("학급 링크를 복사했습니다 📋");
+  } catch {
+    $("classlink-url").select();
+    toast("자동 복사가 막혀 있어요 — 선택된 주소를 직접 복사해 주세요");
+  }
+}
+// 링크가 밖으로 새었을 때: 새 코드로 데이터를 옮기고 예전 코드의 문서는 삭제
+async function rotateClassKey() {
+  if (!confirm("새 학급 링크를 만들까요?\n지금까지 나눠 준 링크와 QR은 더 이상 열리지 않아서, 학생들에게 새 링크를 다시 나눠 줘야 합니다.")) return;
+  const { getDoc, setDoc, deleteDoc } = fb.fs;
+  const oldKey = classKey;
+  const key = newClassKey();
+  try {
+    const snaps = await Promise.all(CLASS_DOCS.map((n) => getDoc(classDoc(n, oldKey))));
+    await Promise.all(snaps.map((s, i) => (s.exists() ? setDoc(classDoc(CLASS_DOCS[i], key), s.data()) : null)));
+    await setDoc(teacherDoc("settings"), { classKey: key, rotatedAt: new Date().toISOString() }, { merge: true });
+    await Promise.all(snaps.filter((s) => s.exists()).map((s) => deleteDoc(s.ref)));
+  } catch (e) {
+    console.error("학급 링크 교체 실패", e);
+    toast("새 링크 만들기에 실패했습니다", 5000);
+    return;
+  }
+  classKey = key;
+  storeClassKey(key);
+  subscribeClassData();
+  openClassLinkModal();
+  toast("새 학급 링크를 만들었습니다. 학생들에게 다시 나눠 주세요 🔄", 5000);
+}
+
+// 학급 코드 없이 들어온 경우 출결·명렬표 대신 보여 줄 안내
+function classLockedHtml() {
+  return isTeacher
+    ? `<div class="empty-state">🔒 우리 반 전용 공간을 여는 중입니다…<br/>계속 이 화면이면 README의 <b>새 보안 규칙</b>을 Firebase에 적용해 주세요.</div>`
+    : `<div class="empty-state">🔒 우리 반만 볼 수 있는 메뉴예요.<br/>선생님이 나눠 준 <b>학급 링크</b>나 <b>QR</b>로 한 번 접속하면<br/>이 기기에서 계속 볼 수 있어요.</div>`;
 }
 
 // ============================================================
@@ -273,16 +487,16 @@ async function deleteNotice() {
 }
 
 // ============================================================
-//  출결 — 우리말샘 핀이 발행한 classboard/attendance 문서 구독
-//  구조: { updatedAt, days: { "YYYY-MM-DD": { "학년-반": [{no, name, label, s}] } } }
+//  출결 — 우리말샘 핀이 발행한 classboard_class/{학급코드}_attendance 문서 구독
+//  구조: { updatedAt, days: { "YYYY-MM-DD": { "학년-반": [{no, name(가린 이름), label, s}] } } }
 // ============================================================
 let attData = null;
 let attLoadFailed = false;
 let attDate = todayStr();
 
 function subscribeAttendance() {
-  const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "attendance"),
+  const { onSnapshot } = fb.fs;
+  return onSnapshot(classDoc("attendance"),
     (snap) => {
       attData = snap.exists() ? snap.data() : null;
       attLoadFailed = false;
@@ -315,6 +529,11 @@ function renderAttendance() {
   $("att-dayinfo").innerHTML = (isWeekend || isHoliday)
     ? `<span class="att-off">${info} — ${isWeekend ? "주말" : "휴일"}입니다</span>` : info;
 
+  if (!classKey) {
+    content.innerHTML = classLockedHtml();
+    $("att-updated").textContent = "";
+    return;
+  }
   if (attLoadFailed) {
     content.innerHTML = `<div class="empty-state">⚠️ 출결 정보를 불러올 수 없습니다.<br/>
       <b>Firestore 보안 규칙</b>이 아직 설정되지 않았을 수 있어요. (README 참고)</div>`;
@@ -322,7 +541,8 @@ function renderAttendance() {
   }
   if (!attData) {
     content.innerHTML = `<div class="empty-state">아직 공유된 출결 데이터가 없습니다.<br/>
-      선생님이 <b>우리말샘 핀 → 출결</b>에서 <b>게시판 공유</b>를 켜면 자동으로 표시됩니다.</div>`;
+      선생님이 <b>우리말샘 핀 → 출결</b>에서 <b>게시판 공유</b>를 켜면 자동으로 표시됩니다.
+      ${isTeacher ? "" : "<br/><span class=\"small\">(학급 링크가 바뀌었다면 선생님께 새 링크를 받아 주세요)</span>"}</div>`;
     $("att-updated").textContent = "";
     return;
   }
@@ -741,30 +961,46 @@ function renderMeals(monday, rows) {
 
 // ============================================================
 //  명렬표 — 제출 항목별 체크리스트
-//  roster: classboard/roster { students: [{no, name}] }
-//  checklists: classboard/checklists { items: [{id, title, createdAt, checks: {no: {c, m}}}] }
+//  반 전용(가린 이름): classboard_class/{학급코드}_roster { students: [{no, name}] }
+//                      classboard_class/{학급코드}_checklists { items: [{id, title, createdAt, checks: {no: {c}}}] }
+//  교사 전용: classboard_teacher/roster (실명) · classboard_teacher/checklist_memos (비고)
 // ============================================================
-let roster = [];
+let roster = [];            // 화면에 쓰는 명단: 교사는 실명, 학생은 가린 이름
+let rosterMasked = [];
+let rosterFull = null;      // 교사 로그인 시에만
 let checklists = [];
+let checklistMemos = {};    // 교사 전용 { 항목id: { 번호: 비고 } }
 let activeChecklistId = null;
 let editingChecklistId = null;
 let checklistSaveTimer = null;
+let memoSaveTimer = null;
 
 function subscribeRoster() {
-  const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "roster"),
-    (snap) => {
-      roster = (snap.exists() && Array.isArray(snap.data().students)) ? snap.data().students : [];
-      renderRoster();
-    },
-    (err) => console.error("명단 불러오기 실패", err));
-  onSnapshot(doc(fb.db, "classboard", "checklists"),
-    (snap) => {
-      checklists = (snap.exists() && Array.isArray(snap.data().items)) ? snap.data().items : [];
-      if (!checklists.some((i) => i.id === activeChecklistId)) activeChecklistId = checklists[0]?.id || null;
-      renderRoster();
-    },
-    (err) => console.error("제출 항목 불러오기 실패", err));
+  const { onSnapshot } = fb.fs;
+  return [
+    onSnapshot(classDoc("roster"),
+      (snap) => {
+        rosterMasked = (snap.exists() && Array.isArray(snap.data().students)) ? snap.data().students : [];
+        applyRoster();
+      },
+      (err) => console.error("명단 불러오기 실패", err)),
+    onSnapshot(classDoc("checklists"),
+      (snap) => {
+        checklists = (snap.exists() && Array.isArray(snap.data().items)) ? snap.data().items : [];
+        if (!checklists.some((i) => i.id === activeChecklistId)) activeChecklistId = checklists[0]?.id || null;
+        renderRoster();
+      },
+      (err) => console.error("제출 항목 불러오기 실패", err)),
+  ];
+}
+
+function applyRoster() {
+  roster = (isTeacher && rosterFull) ? rosterFull : rosterMasked;
+  renderRoster();
+}
+// 교사 화면: 학생이 가린 이름으로 낸 응답도 번호로 실명을 찾아 보여 줌
+function teacherName(no, fallback) {
+  return rosterFull?.find((s) => s.no === no)?.name || fallback;
 }
 
 function renderRoster() {
@@ -772,6 +1008,11 @@ function renderRoster() {
   const tableEl = $("check-table");
   if (!itemsEl) return;
 
+  if (!classKey) {
+    itemsEl.innerHTML = "";
+    tableEl.innerHTML = classLockedHtml();
+    return;
+  }
   if (!checklists.length) {
     itemsEl.innerHTML = "";
     tableEl.innerHTML = `<div class="empty-state">아직 제출 항목이 없습니다.${isTeacher ? "<br/><b>+ 제출 항목</b> 버튼으로 추가해 보세요." : ""}</div>`;
@@ -796,15 +1037,17 @@ function renderRoster() {
   const editBtn = isTeacher
     ? `<button class="btn btn-ghost btn-sm" id="check-item-edit">✏️ 항목 수정</button>` : "";
 
+  // 비고는 교사 전용 문서에만 있어 학생 화면에는 열 자체가 없음
+  const memos = checklistMemos[item.id] || {};
   const rows = roster.map((s) => {
     const rec = checks[String(s.no)] || {};
     const checkCell = isTeacher
       ? `<button class="check-btn ${rec.c ? "done" : ""}" data-no="${s.no}">${rec.c ? "✓" : "·"}</button>`
       : `<button class="check-btn ${rec.c ? "done" : ""}" disabled>${rec.c ? "✓" : "·"}</button>`;
     const memoCell = isTeacher
-      ? `<input class="check-memo" data-no="${s.no}" value="${escapeHtml(rec.m || "")}" placeholder="비고" maxlength="50" />`
-      : `<span class="check-memo-view">${escapeHtml(rec.m || "")}</span>`;
-    return `<tr><td>${s.no}</td><td>${escapeHtml(s.name)}</td><td>${checkCell}</td><td>${memoCell}</td></tr>`;
+      ? `<td><input class="check-memo" data-no="${s.no}" value="${escapeHtml(memos[String(s.no)] || "")}" placeholder="비고" maxlength="50" /></td>`
+      : "";
+    return `<tr><td>${s.no}</td><td>${escapeHtml(s.name)}</td><td>${checkCell}</td>${memoCell}</tr>`;
   }).join("");
 
   tableEl.innerHTML = `
@@ -815,7 +1058,7 @@ function renderRoster() {
     </div>
     <div class="check-table-wrap">
       <table class="att-table">
-        <thead><tr><th>번호</th><th>이름</th><th>제출</th><th>비고</th></tr></thead>
+        <thead><tr><th>번호</th><th>이름</th><th>제출</th>${isTeacher ? "<th>비고 (선생님만)</th>" : ""}</tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -831,9 +1074,11 @@ function renderRoster() {
       }));
     tableEl.querySelectorAll(".check-memo[data-no]").forEach((inp) =>
       inp.addEventListener("change", () => {
-        const rec = (item.checks ||= {})[String(inp.dataset.no)] ||= {};
-        rec.m = inp.value.trim();
-        scheduleChecklistSave();
+        const m = (checklistMemos[item.id] ||= {});
+        const v = inp.value.trim();
+        if (v) m[String(inp.dataset.no)] = v;
+        else delete m[String(inp.dataset.no)];
+        scheduleMemoSave();
       }));
   }
 }
@@ -843,15 +1088,31 @@ function scheduleChecklistSave() {
   checklistSaveTimer = setTimeout(saveChecklists, 600);
 }
 async function saveChecklists() {
-  const { doc, setDoc } = fb.fs;
+  const { setDoc } = fb.fs;
   try {
-    await setDoc(doc(fb.db, "classboard", "checklists"), {
+    await setDoc(classDoc("checklists"), {
       items: checklists,
       updatedAt: new Date().toISOString(),
     });
   } catch (e) {
     console.error(e);
     toast("저장 실패 — 교사 로그인 상태를 확인해 주세요", 5000);
+  }
+}
+function scheduleMemoSave() {
+  clearTimeout(memoSaveTimer);
+  memoSaveTimer = setTimeout(saveChecklistMemos, 600);
+}
+async function saveChecklistMemos() {
+  const { setDoc } = fb.fs;
+  try {
+    await setDoc(teacherDoc("checklist_memos"), {
+      memos: checklistMemos,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error(e);
+    toast("비고 저장 실패 — 교사 로그인 상태를 확인해 주세요", 5000);
   }
 }
 
@@ -882,6 +1143,10 @@ function saveChecklistItem() {
 function deleteChecklistItem() {
   if (!editingChecklistId || !confirm("이 제출 항목과 체크 기록을 삭제할까요?")) return;
   checklists = checklists.filter((i) => i.id !== editingChecklistId);
+  if (checklistMemos[editingChecklistId]) {
+    delete checklistMemos[editingChecklistId];
+    saveChecklistMemos();
+  }
   if (activeChecklistId === editingChecklistId) activeChecklistId = checklists[0]?.id || null;
   $("checkitem-modal").classList.add("hidden");
   renderRoster();
@@ -999,12 +1264,13 @@ async function saveRoster() {
     const m = line.match(/^(\d+)[.)]?\s+(.+)$/);
     return m ? { no: Number(m[1]), name: m[2].trim() } : { no: idx + 1, name: line };
   }).sort((a, b) => a.no - b.no);
-  const { doc, setDoc } = fb.fs;
+  if (!classKey) { toast("우리 반 전용 공간이 아직 준비되지 않았습니다 — README의 새 보안 규칙을 확인해 주세요", 6000); return; }
+  const { setDoc } = fb.fs;
+  const updatedAt = new Date().toISOString();
   try {
-    await setDoc(doc(fb.db, "classboard", "roster"), {
-      students,
-      updatedAt: new Date().toISOString(),
-    });
+    // 실명은 교사 전용 문서에만, 학생이 보는 문서에는 가린 이름만 저장
+    await setDoc(teacherDoc("roster"), { students, updatedAt });
+    await setDoc(classDoc("roster"), { students: maskStudents(students), updatedAt });
     $("roster-modal").classList.add("hidden");
     toast(`명단 ${students.length}명이 저장되었습니다 👥`);
   } catch (e) {
@@ -1189,11 +1455,11 @@ function surveyResultHtml(sv) {
       return `<div class="sv-result-q"><div class="sv-q-title">Q${i + 1}. ${escapeHtml(q.q)}</div>${bars}</div>`;
     }
     const items = resps.map((r) =>
-      `<li><b>${r.no ? r.no + "번 " : ""}${escapeHtml(r.name)}</b> — ${escapeHtml(r.answers?.[i] || "")}</li>`).join("");
+      `<li><b>${r.no ? r.no + "번 " : ""}${escapeHtml(teacherName(r.no, r.name))}</b> — ${escapeHtml(r.answers?.[i] || "")}</li>`).join("");
     return `<div class="sv-result-q"><div class="sv-q-title">Q${i + 1}. ${escapeHtml(q.q)}</div><ul class="sv-text-answers">${items}</ul></div>`;
   }).join("");
 
-  const names = resps.map((r) => `${r.no ? r.no + " " : ""}${escapeHtml(r.name)}`).join(", ");
+  const names = resps.map((r) => `${r.no ? r.no + " " : ""}${escapeHtml(teacherName(r.no, r.name))}`).join(", ");
   return `<div class="sv-form">
     <h3>📊 ${escapeHtml(sv.title)} — 결과 (${resps.length}명 응답)</h3>
     ${qHtml}
@@ -1210,7 +1476,7 @@ async function exportSurveyExcel(id) {
   try { await ensureXLSX(); } catch (e) { toast(e.message); return; }
   const header = ["번호", "이름", "제출 시각", ...sv.questions.map((q, i) => `Q${i + 1}. ${q.q}`)];
   const rows = resps.map((r) => [
-    r.no || "", r.name,
+    r.no || "", teacherName(r.no, r.name),
     r.createdAt?.toDate ? r.createdAt.toDate().toLocaleString("ko-KR") : "",
     ...sv.questions.map((_, i) => r.answers?.[i] ?? ""),
   ]);
@@ -2046,6 +2312,16 @@ function bindEvents() {
     if (e.target === $("roster-modal")) $("roster-modal").classList.add("hidden");
   });
   $("check-add-btn").addEventListener("click", () => openChecklistModal());
+
+  // 학생용 학급 링크 (교사)
+  $("classlink-btn-roster").addEventListener("click", openClassLinkModal);
+  $("classlink-btn-att").addEventListener("click", openClassLinkModal);
+  $("classlink-copy").addEventListener("click", copyClassLink);
+  $("classlink-rotate").addEventListener("click", rotateClassKey);
+  $("classlink-close").addEventListener("click", () => $("classlink-modal").classList.add("hidden"));
+  $("classlink-modal").addEventListener("click", (e) => {
+    if (e.target === $("classlink-modal")) $("classlink-modal").classList.add("hidden");
+  });
   $("ci-save").addEventListener("click", saveChecklistItem);
   $("ci-cancel").addEventListener("click", () => $("checkitem-modal").classList.add("hidden"));
   $("ci-delete").addEventListener("click", deleteChecklistItem);
@@ -2130,6 +2406,11 @@ async function main() {
   $("brand-name").textContent = "학급 게시판";
   $("mail-link").href = `mailto:${TEACHER_EMAIL}`;
   $("mail-text").textContent = TEACHER_EMAIL;
+  captureClassKeyFromUrl();
+  // 게시판을 열어 둔 채 학급 링크를 다시 누른 경우(주소의 # 부분만 바뀜)
+  window.addEventListener("hashchange", () => {
+    if (captureClassKeyFromUrl() && fb) subscribeClassData();
+  });
   initTheme();
   initTabs();
   bindEvents();
