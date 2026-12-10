@@ -72,6 +72,7 @@ function showView(name) {
     const active = document.querySelector(".tool-tab.active")?.dataset.tool || "pick";
     showTool(active);
   }
+  updateNoticeBadge(); // 공지 탭을 열면 배지가 사라짐
 }
 
 // ============================================================
@@ -366,13 +367,49 @@ let notices = [];
 let noticesLoadFailed = false;
 let editingNoticeId = null;
 
+// ---------- 새 공지 배지 ----------
+// 마지막으로 본 공지 시각을 기기에 저장하고, 그보다 새로운 공지 수를 탭에 표시
+const NOTICE_SEEN_KEY = "classboard.noticeSeenAt";
+function storedNoticeSeen() {
+  try { return localStorage.getItem(NOTICE_SEEN_KEY); } catch { return null; }
+}
+function markNoticesSeen() {
+  const latest = notices.reduce((max, n) => Math.max(max, n.createdAt || 0), 0);
+  const prev = Number(storedNoticeSeen()) || 0;
+  try { localStorage.setItem(NOTICE_SEEN_KEY, String(Math.max(prev, latest))); } catch { /* 저장이 막힌 기기는 배지를 띄우지 않음 */ }
+}
+let noticesSnapshotReady = false; // 공지 목록을 한 번이라도 받은 뒤에만 배지를 계산
+function updateNoticeBadge() {
+  if (!noticesSnapshotReady) return;
+  if (!$("view-notice").classList.contains("hidden")) markNoticesSeen();
+  const seen = storedNoticeSeen();
+  const fresh = seen === null ? 0 : notices.filter((n) => (n.createdAt || 0) > Number(seen)).length;
+  const badge = $("notice-badge");
+  badge.textContent = fresh > 9 ? "9+" : String(fresh);
+  badge.classList.toggle("hidden", fresh === 0);
+}
+
+// http(s) 주소만 허용 (javascript: 등은 차단). 'forms.gle/..'처럼 주소만 적으면 https를 붙임
+function safeHttpUrl(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) s = `https://${s}`;
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
+  } catch { return ""; }
+}
+
 function subscribeNotices() {
   const { collection, onSnapshot } = fb.fs;
   onSnapshot(collection(fb.db, "classboard_notices"),
     (snap) => {
       notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       noticesLoadFailed = false;
+      noticesSnapshotReady = true;
+      if (storedNoticeSeen() === null) markNoticesSeen(); // 처음 방문: 지금까지의 공지는 읽은 것으로
       renderNotices();
+      updateNoticeBadge();
     },
     (err) => {
       console.error("공지 불러오기 실패", err);
@@ -419,6 +456,9 @@ function renderNotices() {
       ? `<div class="notice-items">📎 ${n.items.map((i) => `<span class="notice-item-chip">${escapeHtml(i)}</span>`).join("")}</div>`
       : "";
     const created = n.createdAt ? new Date(n.createdAt).toLocaleDateString("ko-KR") : "";
+    const link = safeHttpUrl(n.link);
+    const linkBtn = link
+      ? `<a class="btn btn-ghost btn-sm notice-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">🔗 관련 링크 열기</a>` : "";
     const editBtn = isTeacher
       ? `<button class="btn btn-ghost btn-sm" data-edit="${n.id}">✏️ 수정</button>` : "";
     return `<div class="notice-card ${n.pinned ? "pinned" : ""}">
@@ -430,7 +470,7 @@ function renderNotices() {
       ${items}
       <div class="notice-foot">
         <span class="notice-date">${created} 등록</span>
-        <span class="spacer"></span>${editBtn}
+        <span class="spacer"></span>${linkBtn}${editBtn}
       </div>
     </div>`;
   }).join("");
@@ -446,6 +486,7 @@ function openNoticeModal(id = null) {
   $("nt-body").value = n?.body || "";
   $("nt-deadline").value = n?.deadline || "";
   $("nt-items").value = (n?.items || []).join(", ");
+  $("nt-link").value = n?.link || "";
   $("nt-pinned").checked = !!n?.pinned;
   $("nt-delete").classList.toggle("hidden", !n);
   $("nt-save").textContent = n ? "저장" : "등록";
@@ -456,10 +497,14 @@ async function saveNotice() {
   const title = $("nt-title").value.trim();
   const body = $("nt-body").value.trim();
   if (!title) { toast("제목을 입력해 주세요"); return; }
+  const linkRaw = $("nt-link").value.trim();
+  const link = safeHttpUrl(linkRaw);
+  if (linkRaw && !link) { toast("링크 주소를 확인해 주세요 (http 또는 https 주소)", 4000); return; }
   const data = {
     title, body,
     deadline: $("nt-deadline").value || null,
     items: $("nt-items").value.split(",").map((s) => s.trim()).filter(Boolean),
+    link: link || null,
     pinned: $("nt-pinned").checked,
   };
   const { doc, collection, addDoc, updateDoc } = fb.fs;
@@ -2187,7 +2232,7 @@ function showTool(name) {
   if (name === "roulette") drawRoulette(rouItems(), rouAngle);
   if (name === "clock") { clockTick(); clockTimer = setInterval(clockTick, 500); }
   if (name === "board") initWhiteboard();
-  if (name === "qr" && !$("qr-text").value) $("qr-text").value = "https://woorimalsam-lab.github.io/classroom/";
+  if (name === "qr" && !$("qr-text").value) $("qr-text").value = new URL("./", location.href).href;
 }
 
 // ============================================================
@@ -2372,7 +2417,7 @@ function bindEvents() {
   // QR
   $("qr-make").addEventListener("click", makeQR);
   $("qr-board").addEventListener("click", () => {
-    $("qr-text").value = "https://woorimalsam-lab.github.io/classroom/";
+    $("qr-text").value = new URL("./", location.href).href;
     makeQR();
   });
   // 점수판

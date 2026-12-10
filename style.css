@@ -93,6 +93,13 @@ body {
 .navbtn .navicon { font-size: 1.15rem; }
 .navbtn.active { color: var(--primary); background: var(--primary-soft); font-weight: 700; }
 .navbtn:hover { background: var(--primary-soft); }
+.navbtn { position: relative; }
+.nav-badge {
+  position: absolute; top: 2px; right: 2px;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  background: var(--danger); color: #fff;
+  font-size: 0.7rem; font-weight: 700; line-height: 18px; text-align: center;
+}
 a.navbtn { text-decoration: none; line-height: normal; }
 
 /* ---------- 메인/패널 ---------- */
@@ -168,6 +175,7 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 0.85rem; col
 }
 .notice-foot { margin-top: 10px; display: flex; align-items: center; gap: 10px; }
 .notice-date { font-size: 0.76rem; color: var(--muted); }
+.notice-link { text-decoration: none; }
 
 /* ---------- 출결 ---------- */
 .att-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -264,6 +272,11 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 0.85rem; col
 }
 .secret-msg-foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .secret-msg-date { font-size: 0.75rem; color: var(--muted); }
+.safety-note {
+  margin-bottom: 14px; padding: 12px 14px; border-radius: 12px;
+  background: var(--warn-soft); border: 1px solid var(--line);
+  font-size: 0.9rem; line-height: 1.7;
+}
 
 /* ---------- 이메일 링크 ---------- */
 .mail-link {

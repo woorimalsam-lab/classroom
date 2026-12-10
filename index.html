@@ -9,6 +9,11 @@
   <link rel="preload" as="font" type="font/woff2" href="fonts/all-1.woff2" crossorigin />
   <link rel="preload" as="font" type="font/woff2" href="fonts/power-1.woff2" crossorigin />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏫</text></svg>" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <meta name="theme-color" content="#3b6ef5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="학급 게시판" />
 </head>
 <body>
   <header class="topbar">
@@ -23,7 +28,7 @@
   </header>
 
   <nav class="tabbar" id="tabbar">
-    <button class="navbtn active" data-view="notice"><span class="navicon">📢</span>공지사항</button>
+    <button class="navbtn active" data-view="notice"><span class="navicon">📢</span>공지사항<span id="notice-badge" class="nav-badge hidden"></span></button>
     <button class="navbtn" data-view="timetable"><span class="navicon">🕐</span>시간표</button>
     <button class="navbtn" data-view="attendance"><span class="navicon">📋</span>출결</button>
     <button class="navbtn" data-view="calendar"><span class="navicon">📅</span>일정</button>
@@ -408,6 +413,10 @@
             선생님께만 전달되는 <b>비밀 메시지</b>입니다. 다른 학생은 볼 수 없어요.<br />
             이름을 밝히고 싶으면 마지막에 적어 주세요. (안 적으면 완전 익명)
           </p>
+          <div class="safety-note">
+            🧡 많이 힘들거나 지금 위험하다면, 이곳보다 가까운 어른(선생님·가족)에게 바로 말해 주세요.
+            급한 상황이면 <b>112</b>(경찰)·<b>119</b>(응급)에 전화하고, 마음이 힘들 때는 <b>1388</b>(청소년 상담)에도 연락할 수 있어요.
+          </div>
           <textarea id="secret-text" rows="6" maxlength="1000"
             placeholder="하고 싶은 말, 고민, 건의사항 등을 자유롭게 적어 주세요. (최대 1,000자)"></textarea>
           <div class="secret-actions">
@@ -449,6 +458,9 @@
       </div>
       <label>제출 서류 / 준비물 (선택, 쉼표로 구분)
         <input id="nt-items" type="text" placeholder="예: 확인서 원본, 학부모 동의서" />
+      </label>
+      <label>관련 링크 (선택, 구글폼·드라이브 주소)
+        <input id="nt-link" type="text" inputmode="url" placeholder="예: https://forms.gle/..." />
       </label>
       <div class="modal-actions">
         <button id="nt-delete" class="btn btn-danger hidden">삭제</button>
