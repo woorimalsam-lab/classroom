@@ -185,9 +185,13 @@ function captureClassKeyFromUrl() {
   toast("우리 반 학급 링크가 이 기기에 저장되었습니다 🔒");
   return true;
 }
-function newClassKey() {
+// 학급 코드·서명 링크 토큰처럼 추측할 수 없는 무작위 문자열
+function randomToken(len = 24) {
   const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  return Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => abc[b & 63]).join("");
+  return Array.from(crypto.getRandomValues(new Uint8Array(len)), (b) => abc[b & 63]).join("");
+}
+function newClassKey() {
+  return randomToken(24);
 }
 const classDoc = (name, key = classKey) => fb.fs.doc(fb.db, "classboard_class", `${key}_${name}`);
 const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", `${DOC_PREFIX}${name}`);
@@ -2312,10 +2316,12 @@ function subscribeSecrets() {
 // ============================================================
 // ============================================================
 //  출결 체크 — 담임이 날짜·교시별로 미인정 결석·지각·조퇴를 입력하고,
-//  해당 학생의 학부모가 스마트폰에 손으로 서명하면 그 서명 이미지가 게시판에 남음
-//  - 상태: classboard_class/{학급코드}_check_{날짜}_{교시}   {marks: {번호: 상태}, updatedAt}  (교사만 쓰기)
-//  - 서명: classboard_class/{학급코드}_sign_{날짜}_{교시}_{번호}  {img, signedAt}  (학부모는 만들기만 가능)
-//  이름은 저장하지 않고, 화면에서 명단(교사: 실명 / 학부모: 가린 이름)과 번호로 맞춰 보여 줌
+//  학생마다 만든 개인 서명 링크를 그 학생의 학부모에게만 보냄
+//  학부모는 링크(…/#sign=토큰)로 들어와 자녀 한 줄만 보고 서명함. 다른 학생의 기록은 볼 수 없음
+//  - 출결 기록: classboard_attcheck/{접두사}check_{날짜}_{교시}  {marks: {번호: 상태}}  (교사만 읽기·쓰기)
+//  - 서명 링크: classboard_signlink/{무작위 토큰}  {board, date, period, no, name(가린 이름), status, img?, signedAt?}
+//    · 토큰을 아는 사람만 그 한 줄을 읽음 (목록 조회는 교사만)
+//    · 학부모는 아직 서명이 없을 때 img·signedAt만 한 번 쓸 수 있음. 지우기·상태 변경은 교사만
 // ============================================================
 const AC_STATUSES = ["미인정결석", "미인정지각", "미인정조퇴"];
 const AC_CLASS = { 미인정결석: "absent", 미인정지각: "late", 미인정조퇴: "leave" };
@@ -2324,91 +2330,102 @@ let acPeriod = "1";
 let acMarks = {};     // 저장된 상태 (번호 -> 상태)
 let acDraft = {};     // 교사가 고르는 중인 상태
 let acDirty = false;  // 저장 안 된 변경이 있음
-let acSigs = {};      // 번호 -> 서명 이미지 (data URL)
+let acLinks = {};     // 교사: 번호 -> {id(토큰), status, img, signedAt} — 이 날짜·교시의 서명 링크
 let acUnsubs = [];
-let acSigNo = null;   // 서명 중인 번호
-let acInk = false;    // 캔버스에 글씨가 한 번이라도 그려졌는지
-let acDrawing = false;
-let acLast = null;
+let linkModal = null; // 교사: 열려 있는 서명 링크 {token, no}
 
-const acId = (date, period, no = null) =>
-  no == null ? `check_${date}_${period}` : `sign_${date}_${period}_${no}`;
+let slToken = null;   // 학부모: 열린 서명 링크의 토큰
+let slData = null;    // 서명 링크 문서 내용 (없으면 null)
+let slLoaded = false;
+let slErr = "";
+let slInk = false;    // 서명 칸에 글씨가 한 번이라도 그려졌는지
+
+const acDoc = (name) => fb.fs.doc(fb.db, "classboard_attcheck", `${DOC_PREFIX}${name}`);
+const signLinkDoc = (token) => fb.fs.doc(fb.db, "classboard_signlink", token);
+const signLinkUrl = (token) => `${location.origin}${location.pathname}#sign=${token}`;
+const acId = (date, period) => `check_${date}_${period}`;
 const acActive = () => !$("view-attcheck").classList.contains("hidden");
 
-function acLabel() {
-  const [, m, d] = acDate.split("-").map(Number);
-  return `${m}월 ${d}일 (${DOW[parseYmd(acDate).getDay()]}) · ${acPeriod}교시`;
+function dayLabel(date, period) {
+  const [, m, d] = String(date).split("-").map(Number);
+  return `${m}월 ${d}일 (${DOW[parseYmd(date).getDay()]}) · ${period}교시`;
 }
+const acLabel = () => dayLabel(acDate, acPeriod);
 
 function acResetDraft() {
   acDirty = false;
   acDraft = {};
 }
 
+// 교사만 이 날짜·교시의 출결과 서명 링크를 구독함. 학부모·학생은 구독하지 않음
 function subscribeAttCheck() {
   acUnsubs.forEach((u) => u());
   acUnsubs = [];
-  acSigs = {};
-  if (!classKey) { renderAttCheck(); return; }
-  const { onSnapshot } = fb.fs;
-  acUnsubs.push(onSnapshot(classDoc(acId(acDate, acPeriod)),
+  acLinks = {};
+  if (!isTeacher) { renderAttCheck(); return; }
+  const { onSnapshot, query, collection, where } = fb.fs;
+  acUnsubs.push(onSnapshot(acDoc(acId(acDate, acPeriod)),
     (snap) => {
       acMarks = (snap.exists() && snap.data().marks) || {};
       if (!acDirty) acDraft = { ...acMarks };
       renderAttCheck();
     },
     (err) => console.error("출결 체크 불러오기 실패", err)));
-  // 학부모 서명: 명단 번호마다 문서 하나 (목록 조회 없이 문서 이름으로 읽음)
-  for (const s of roster) {
-    acUnsubs.push(onSnapshot(classDoc(acId(acDate, acPeriod, s.no)),
-      (snap) => {
-        if (snap.exists() && snap.data().img) acSigs[s.no] = snap.data().img;
-        else delete acSigs[s.no];
-        renderAttCheck();
-      },
-      () => {}));
-  }
+  acUnsubs.push(onSnapshot(
+    query(collection(fb.db, "classboard_signlink"),
+      where("board", "==", BOARD_ID),
+      where("date", "==", acDate),
+      where("period", "==", acPeriod)),
+    (snap) => {
+      acLinks = {};
+      snap.forEach((d) => {
+        const v = d.data();
+        acLinks[String(v.no)] = { id: d.id, status: v.status || "", img: v.img || null, signedAt: v.signedAt || null };
+      });
+      renderAttCheck();
+    },
+    (err) => console.error("서명 링크 불러오기 실패", err)));
   renderAttCheck();
 }
 
 function renderAttCheck() {
   const wrap = $("ac-content");
   if (!wrap) return;
+  $("ac-toolbar").classList.toggle("hidden", !isTeacher);
+  $("ac-save").classList.toggle("hidden", !(isTeacher && roster.length));
+  if (!isTeacher) {
+    $("ac-label").textContent = "";
+    wrap.innerHTML = `<div class="empty-state">🔒 출결 기록은 선생님만 볼 수 있어요.<br/>학부모님은 선생님이 보내 드린 <b>서명 링크</b>를 열어 주세요.</div>`;
+    return;
+  }
   $("ac-date").value = acDate;
   $("ac-period").value = acPeriod;
   $("ac-label").textContent = acLabel();
-  $("ac-save").classList.toggle("hidden", !(isTeacher && classKey && roster.length));
-  if (!classKey) { wrap.innerHTML = classLockedHtml(); return; }
   if (!roster.length) {
-    wrap.innerHTML = `<div class="empty-state">등록된 명단이 없습니다.${isTeacher ? "<br/><b>👥 명단 등록</b>을 먼저 해 주세요." : "<br/>선생님이 명단을 등록하면 표시됩니다."}</div>`;
+    wrap.innerHTML = `<div class="empty-state">등록된 명단이 없습니다.<br/><b>👥 명단 등록</b>을 먼저 해 주세요.</div>`;
     return;
   }
-  const marks = isTeacher ? acDraft : acMarks;
   const rows = roster.map((s) => {
     const no = String(s.no);
-    const st = marks[no] || "";
-    const signed = acSigs[s.no];
+    const st = acDraft[no] || "";
+    const saved = acMarks[no] || "";
+    const link = acLinks[no];
     const name = escapeHtml(s.name);
-    const status = isTeacher
-      ? `<select class="ac-select" data-no="${no}" aria-label="${name} 출결">
+    const select = `<select class="ac-select" data-no="${no}" aria-label="${name} 출결">
            <option value="">정상</option>${AC_STATUSES.map((x) => `<option${x === st ? " selected" : ""}>${x}</option>`).join("")}
-         </select>`
-      : (st ? `<span class="ac-badge ${AC_CLASS[st]}">${st}</span>` : `<span class="muted small">이상 없음</span>`);
-    let sign = "";
-    if (st && signed) {
-      sign = `<img class="ac-sig" src="${escapeHtml(signed)}" alt="${name} 서명" />`
-        + (isTeacher ? ` <button class="btn btn-ghost btn-sm" data-unsign="${no}">지우기</button>` : "");
-    } else if (st) {
-      sign = isTeacher
-        ? `<span class="muted small">서명 대기</span>`
-        : `<button class="btn btn-primary btn-sm" data-sign="${no}">✍️ 서명하기</button>`;
-    }
-    return `<tr><td>${s.no}</td><td>${name}</td><td>${status}</td><td>${sign}</td></tr>`;
+         </select>`;
+    let sign;
+    if (!saved) sign = `<span class="muted small">—</span>`;
+    else if (link?.img) sign = `<img class="ac-sig" src="${escapeHtml(link.img)}" alt="${name} 서명" /> <button class="btn btn-ghost btn-sm" data-unsign="${no}">지우기</button>`;
+    else sign = `<button class="btn btn-primary btn-sm" data-link="${no}">🔗 ${link ? "링크 보기" : "서명 링크 만들기"}</button>${link ? ` <span class="muted small">서명 대기</span>` : ""}`;
+    return `<tr><td>${s.no}</td><td>${name}</td><td>${select}</td><td>${sign}</td></tr>`;
   }).join("");
-  const dirtyNote = isTeacher && acDirty ? `<p class="muted small" style="margin-top:10px;">바뀐 내용이 있어요. 💾 저장을 눌러 주세요.</p>` : "";
+  const note = acDirty
+    ? `<p class="muted small" style="margin-top:10px;">바뀐 내용이 있어요. 💾 저장을 눌러 주세요.</p>`
+    : `<p class="muted small" style="margin-top:10px;">🔗 링크는 학생마다 따로 만들어요. 그 학생의 학부모님께만 보내 주세요.</p>`;
   wrap.innerHTML = `<div class="ac-wrap"><table class="ac-table">
       <thead><tr><th>번호</th><th>이름</th><th>출결</th><th>학부모 서명</th></tr></thead>
-      <tbody>${rows}</tbody></table></div>${dirtyNote}`;
+      <tbody>${rows}</tbody></table></div>${note}`;
 }
 
 function acOnSelect(e) {
@@ -2420,12 +2437,19 @@ function acOnSelect(e) {
   renderAttCheck();
 }
 
+// 출결 기록 저장 + 이미 만든 서명 링크의 상태도 같이 맞춤
 async function acSave() {
   const btn = $("ac-save");
   btn.disabled = true;
   try {
-    await fb.fs.setDoc(classDoc(acId(acDate, acPeriod)),
+    const batch = fb.fs.writeBatch(fb.db);
+    batch.set(acDoc(acId(acDate, acPeriod)),
       { date: acDate, period: acPeriod, marks: acDraft, updatedAt: new Date().toISOString() });
+    for (const [no, link] of Object.entries(acLinks)) {
+      const st = acDraft[no] || "";
+      if (link.status !== st) batch.update(signLinkDoc(link.id), { status: st });
+    }
+    await batch.commit();
     acMarks = { ...acDraft };
     acDirty = false;
     toast("출결 체크를 저장했습니다 ✅");
@@ -2438,9 +2462,156 @@ async function acSave() {
   }
 }
 
-// ---- 서명 ----
-function acClearCanvas() {
-  const c = $("sign-canvas");
+// ---- 교사: 학생별 서명 링크 ----
+async function acLinkFor(no) {
+  if (!isTeacher) return;
+  const key = String(no);
+  const existing = acLinks[key];
+  if (existing) return openLinkModal(no, existing.id);
+  const s = roster.find((x) => String(x.no) === key);
+  if (!s || !acMarks[key]) { toast("출결을 고르고 💾 저장한 뒤 링크를 만들어 주세요"); return; }
+  const token = randomToken();
+  try {
+    // 학부모 화면에는 가린 이름만 보이도록 이름도 가려서 저장
+    await fb.fs.setDoc(signLinkDoc(token), {
+      board: BOARD_ID, date: acDate, period: acPeriod, no: s.no,
+      name: maskName(s.name), status: acMarks[key], createdAt: new Date().toISOString(),
+    });
+    openLinkModal(no, token);
+  } catch (e) {
+    console.error(e);
+    toast("서명 링크를 만들지 못했습니다 — 교사 로그인과 Firestore 규칙을 확인해 주세요", 5000);
+  }
+}
+
+async function openLinkModal(no, token) {
+  const s = roster.find((x) => String(x.no) === String(no));
+  linkModal = { token, no: String(no) };
+  const url = signLinkUrl(token);
+  $("signlink-title").textContent = `✍️ ${no}번 ${s?.name || ""} · ${acLabel()}`;
+  $("signlink-url").value = url;
+  $("signlink-qr").innerHTML = "";
+  $("signlink-revoke").classList.toggle("hidden", !!acLinks[String(no)]?.img);
+  $("signlink-modal").classList.remove("hidden");
+  try { await ensureQRLib(); } catch (e) { toast(e.message); return; }
+  new QRCode($("signlink-qr"), { text: url, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+}
+
+function closeLinkModal() {
+  $("signlink-modal").classList.add("hidden");
+  linkModal = null;
+}
+
+async function copySignLink() {
+  const input = $("signlink-url");
+  try {
+    await navigator.clipboard.writeText(input.value);
+    toast("서명 링크를 복사했습니다 📋");
+  } catch {
+    input.select();
+    toast("자동 복사가 막혀 있어요 — 선택된 주소를 직접 복사해 주세요");
+  }
+}
+
+// 잘못 보냈을 때: 서명이 없는 링크만 없앨 수 있음 (서명 이미지가 함께 사라지지 않도록)
+async function revokeSignLink() {
+  if (!linkModal) return;
+  const { token, no } = linkModal;
+  if (!confirm(`${no}번 서명 링크를 없앨까요?\n이 링크로는 더 이상 열리지 않아요. 새 링크는 다시 만들 수 있어요.`)) return;
+  try {
+    await fb.fs.deleteDoc(signLinkDoc(token));
+    toast("서명 링크를 없앴습니다");
+    closeLinkModal();
+  } catch (e) {
+    console.error(e);
+    toast("없애지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+// 교사: 학부모 서명 지우기 (다시 서명할 수 있게 됨)
+async function acRemoveSign(no) {
+  const link = acLinks[String(no)];
+  if (!isTeacher || !link?.img) return;
+  if (!confirm(`${no}번 서명을 지울까요?\n지운 뒤에는 같은 링크로 다시 서명할 수 있어요.`)) return;
+  try {
+    const { updateDoc, deleteField } = fb.fs;
+    await updateDoc(signLinkDoc(link.id), { img: deleteField(), signedAt: deleteField() });
+    toast("서명을 지웠습니다");
+  } catch (e) {
+    console.error(e);
+    toast("삭제 실패 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+// ---- 학부모: 서명 링크(#sign=토큰)로 들어온 화면 ----
+// 학급 링크와 달리 학급 코드를 저장하지 않음. 이 주소로 열린 화면에서는 그 학생 한 줄만 다룸
+function captureSignTokenFromUrl() {
+  const m = /[#&]sign=([A-Za-z0-9_-]{16,64})/.exec(location.hash);
+  if (!m) return false;
+  slToken = m[1];
+  return true;
+}
+
+function subscribeSignLink() {
+  if (!fb) {
+    slErr = "서버에 연결하지 못했어요. 잠시 후 다시 열어 주세요.";
+    slLoaded = true;
+    slData = null;
+    renderSignLink();
+    return;
+  }
+  renderSignLink();
+  fb.fs.onSnapshot(signLinkDoc(slToken),
+    (snap) => {
+      slLoaded = true;
+      slData = snap.exists() ? snap.data() : null;
+      renderSignLink();
+    },
+    (err) => {
+      console.error("서명 링크 불러오기 실패", err);
+      slErr = "서명 링크를 불러오지 못했어요. 잠시 후 다시 열어 주세요.";
+      slLoaded = true;
+      slData = null;
+      renderSignLink();
+    });
+}
+
+function renderSignLink() {
+  const info = $("sl-info");
+  const msg = $("sl-msg");
+  const area = $("sl-sign-area");
+  const done = $("sl-signed");
+  const show = (el, on) => el.classList.toggle("hidden", !on);
+  if (!slLoaded) {
+    info.innerHTML = "";
+    msg.textContent = "불러오는 중…";
+    show(msg, true); show(area, false); show(done, false);
+    return;
+  }
+  if (!slData) {
+    info.innerHTML = "";
+    msg.innerHTML = slErr || "이 서명 링크를 찾을 수 없어요.<br/>선생님께 새 링크를 받아 주세요.";
+    show(msg, true); show(area, false); show(done, false);
+    return;
+  }
+  const d = slData;
+  const status = AC_STATUSES.includes(d.status) ? d.status : "";
+  info.innerHTML = `<div class="sl-title">${escapeHtml(dayLabel(d.date, d.period))}</div>
+    <div class="sl-student">${escapeHtml(String(d.no))}번 ${escapeHtml(d.name || "")}</div>
+    ${status ? `<span class="ac-badge ${AC_CLASS[status]}">${status}</span>` : ""}`;
+  if (!status) {
+    msg.textContent = "이 날짜·교시에는 미인정 출결 기록이 없어요. 서명하지 않으셔도 됩니다.";
+    show(msg, true); show(area, false); show(done, false);
+  } else if (d.img) {
+    $("sl-sig-img").src = d.img;
+    show(msg, false); show(area, false); show(done, true);
+  } else {
+    show(msg, false); show(area, true); show(done, false);
+  }
+}
+
+// ---- 서명 칸(캔버스) ----
+function clearSignPad(c) {
   const g = c.getContext("2d");
   g.fillStyle = "#fff";
   g.fillRect(0, 0, c.width, c.height);
@@ -2448,64 +2619,73 @@ function acClearCanvas() {
   g.lineCap = "round";
   g.lineJoin = "round";
   g.strokeStyle = "#1d2433";
-  acInk = false;
 }
 
-function acOpenSign(no) {
-  acSigNo = no;
-  const name = roster.find((s) => String(s.no) === String(no))?.name || "";
-  $("sign-title").textContent = `✍️ ${no}번 ${name} · ${acLabel()}`;
-  acClearCanvas();
-  $("sign-modal").classList.remove("hidden");
-}
-
-function acPoint(e) {
-  const c = $("sign-canvas");
+function canvasPoint(c, e) {
   const r = c.getBoundingClientRect();
   return [(e.clientX - r.left) * (c.width / r.width), (e.clientY - r.top) * (c.height / r.height)];
 }
 
-// 서명을 480×192 PNG(없으면 JPEG)로 줄여 문자열로 만듦 — 문서 크기 제한(약 1MiB) 안에 들도록
-function acExportSign() {
+// 서명을 480×192 PNG로 줄임. 문서 크기 제한(300,000자) 안에 들도록 JPEG로 낮춤
+function exportSignImage(c) {
   const out = document.createElement("canvas");
   out.width = 480;
   out.height = 192;
   const g = out.getContext("2d");
   g.fillStyle = "#fff";
   g.fillRect(0, 0, out.width, out.height);
-  g.drawImage($("sign-canvas"), 0, 0, out.width, out.height);
+  g.drawImage(c, 0, 0, out.width, out.height);
   let url = out.toDataURL("image/png");
   if (url.length > 290000) url = out.toDataURL("image/jpeg", 0.8);
+  if (url.length > 290000) url = out.toDataURL("image/jpeg", 0.5);
   return url;
 }
 
-async function acSaveSign() {
-  if (!acInk) { toast("서명을 먼저 해 주세요 ✍️"); return; }
-  const btn = $("sign-save");
+async function saveSignLink() {
+  if (!slInk) { toast("서명을 먼저 해 주세요 ✍️"); return; }
+  if (!slData || slData.img) return;
+  const btn = $("sl-save");
   btn.disabled = true;
   try {
-    // 만들기만 허용되므로, 이미 서명된 칸은 덮어쓰지 못함
-    await fb.fs.setDoc(classDoc(acId(acDate, acPeriod, acSigNo)),
-      { img: acExportSign(), signedAt: Date.now() });
-    $("sign-modal").classList.add("hidden");
+    // 규칙상 아직 서명이 없을 때만 img·signedAt을 쓸 수 있음
+    await fb.fs.updateDoc(signLinkDoc(slToken),
+      { img: exportSignImage($("sl-canvas")), signedAt: Date.now() });
     toast("서명이 저장되었습니다 ✍️");
   } catch (e) {
     console.error(e);
-    toast("서명을 저장하지 못했습니다. 이미 서명되어 있거나 연결을 확인해 주세요.", 5000);
+    toast("서명을 저장하지 못했습니다. 이미 서명되었거나 연결을 확인해 주세요.", 5000);
   } finally {
     btn.disabled = false;
   }
 }
 
-async function acRemoveSign(no) {
-  if (!isTeacher || !confirm(`${no}번 서명을 지울까요?`)) return;
-  try {
-    await fb.fs.deleteDoc(classDoc(acId(acDate, acPeriod, no)));
-    toast("서명을 지웠습니다");
-  } catch (e) {
-    console.error(e);
-    toast("삭제 실패 — 교사 로그인을 확인해 주세요", 4000);
-  }
+function bindSignPad() {
+  const c = $("sl-canvas");
+  clearSignPad(c);
+  let drawing = false;
+  let last = null;
+  c.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    drawing = true;
+    c.setPointerCapture(e.pointerId);
+    last = canvasPoint(c, e);
+  });
+  c.addEventListener("pointermove", (e) => {
+    if (!drawing) return;
+    const [x, y] = canvasPoint(c, e);
+    const g = c.getContext("2d");
+    g.beginPath();
+    g.moveTo(last[0], last[1]);
+    g.lineTo(x, y);
+    g.stroke();
+    last = [x, y];
+    slInk = true;
+  });
+  const endDraw = () => { drawing = false; };
+  c.addEventListener("pointerup", endDraw);
+  c.addEventListener("pointercancel", endDraw);
+  $("sl-clear").addEventListener("click", () => { clearSignPad(c); slInk = false; });
+  $("sl-save").addEventListener("click", saveSignLink);
 }
 
 function bindAttCheck() {
@@ -2529,37 +2709,20 @@ function bindAttCheck() {
   const wrap = $("ac-content");
   wrap.addEventListener("change", acOnSelect);
   wrap.addEventListener("click", (e) => {
-    const signBtn = e.target.closest("[data-sign]");
-    if (signBtn) return acOpenSign(signBtn.dataset.sign);
+    const linkBtn = e.target.closest("[data-link]");
+    if (linkBtn) return acLinkFor(linkBtn.dataset.link);
     const unsignBtn = e.target.closest("[data-unsign]");
     if (unsignBtn) acRemoveSign(unsignBtn.dataset.unsign);
   });
 
-  const c = $("sign-canvas");
-  c.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    acDrawing = true;
-    c.setPointerCapture(e.pointerId);
-    acLast = acPoint(e);
+  $("signlink-close").addEventListener("click", closeLinkModal);
+  $("signlink-copy").addEventListener("click", copySignLink);
+  $("signlink-revoke").addEventListener("click", revokeSignLink);
+  $("signlink-modal").addEventListener("click", (e) => {
+    if (e.target === $("signlink-modal")) closeLinkModal();
   });
-  c.addEventListener("pointermove", (e) => {
-    if (!acDrawing) return;
-    const [x, y] = acPoint(e);
-    const g = c.getContext("2d");
-    g.beginPath();
-    g.moveTo(acLast[0], acLast[1]);
-    g.lineTo(x, y);
-    g.stroke();
-    acLast = [x, y];
-    acInk = true;
-  });
-  const endDraw = () => { acDrawing = false; };
-  c.addEventListener("pointerup", endDraw);
-  c.addEventListener("pointercancel", endDraw);
 
-  $("sign-clear").addEventListener("click", acClearCanvas);
-  $("sign-cancel").addEventListener("click", () => $("sign-modal").classList.add("hidden"));
-  $("sign-save").addEventListener("click", acSaveSign);
+  bindSignPad();
 }
 
 function bindEvents() {
@@ -2716,6 +2879,12 @@ async function main() {
   $("mail-link").href = `mailto:${TEACHER_EMAIL}`;
   $("mail-text").textContent = TEACHER_EMAIL;
   captureClassKeyFromUrl();
+  // 학부모 서명 링크(#sign=토큰)로 들어오면 그 학생 한 줄만 보이는 화면으로 바꿈
+  const signMode = captureSignTokenFromUrl();
+  if (signMode) {
+    document.body.classList.add("signlink-mode");
+    $("view-signlink").classList.remove("hidden");
+  }
   // 게시판을 열어 둔 채 학급 링크를 다시 누른 경우(주소의 # 부분만 바뀜)
   window.addEventListener("hashchange", () => {
     if (captureClassKeyFromUrl() && fb) subscribeClassData();
@@ -2732,5 +2901,6 @@ async function main() {
     console.error("Firebase 초기화 실패", e);
     toast("서버 연결에 실패했습니다", 5000);
   }
+  if (signMode) subscribeSignLink();
 }
 main();
