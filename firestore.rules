@@ -56,8 +56,7 @@ service cloud.firestore {
         !('img' in resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['img', 'signedAt'])
         && request.resource.data.img is string
-        && (request.resource.data.img.startsWith('data:image/png;base64,')
-            || request.resource.data.img.startsWith('data:image/jpeg;base64,'))
+        && request.resource.data.img.matches('^data:image/(png|jpeg);base64,[A-Za-z0-9+/=]+$')
         && request.resource.data.img.size() <= 300000
         && request.resource.data.signedAt is number
       );
