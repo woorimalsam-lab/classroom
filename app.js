@@ -6,10 +6,14 @@
 //  - 급식: NEIS 교육정보 개방 포털 API
 // ============================================================
 import {
-  firebaseConfig, TEACHER_EMAIL, NEIS, ACADEMIC_CALENDAR_URL,
+  firebaseConfig, TEACHER_EMAIL, NEIS, ACADEMIC_CALENDAR_URL, BOARD_ID,
 } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
+
+// 사이트별 데이터 분리: 원본(BOARD_ID "")은 기존 이름 그대로, 복제본은 앞에 사이트 이름을 붙임
+const DOC_PREFIX = BOARD_ID ? `${BOARD_ID}_` : "";           // Firestore 단일 문서 이름
+const lsKey = (k) => (BOARD_ID ? `${BOARD_ID}.${k}` : k);    // 이 기기의 저장 키
 
 // ---------- 공용 유틸 ----------
 function ymd(d) {
@@ -159,7 +163,7 @@ async function login() {
 //               · checklist_memos {memos: {항목id: {번호: 비고}}}
 //  - 학생은 선생님이 나눠준 학급 링크(…/#k=코드)로 한 번 접속하면 이 기기에 코드가 저장됨
 // ============================================================
-const CLASS_KEY_STORE = "classboard.classKey";
+const CLASS_KEY_STORE = lsKey("classboard.classKey");
 const CLASS_DOCS = ["attendance", "roster", "checklists"];
 let classKey = readStoredClassKey();
 let classUnsubs = [];
@@ -186,7 +190,7 @@ function newClassKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => abc[b & 63]).join("");
 }
 const classDoc = (name, key = classKey) => fb.fs.doc(fb.db, "classboard_class", `${key}_${name}`);
-const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", name);
+const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", `${DOC_PREFIX}${name}`);
 
 // 학생 화면용 이름 가리기: ○○ → 김*수, 이수 → 이*, 남궁민수 → 남**수 ("(명단 외)" 같은 안내는 그대로)
 function maskName(name) {
@@ -275,6 +279,7 @@ function teardownTeacherData() {
 
 // 예전 공개 문서(classboard/attendance·roster·checklists)를 우리 반 전용 공간으로 옮기고 삭제
 async function migrateLegacyClassData() {
+  if (BOARD_ID) return; // 복제본은 원본의 예전 문서를 가져오지 않음
   const { doc, getDoc, setDoc, deleteDoc } = fb.fs;
   const olds = await Promise.all(CLASS_DOCS.map((id) => getDoc(doc(fb.db, "classboard", id))));
   if (!olds.some((s) => s.exists())) return;
@@ -370,7 +375,7 @@ let editingNoticeId = null;
 
 // ---------- 새 공지 배지 ----------
 // 마지막으로 본 공지 시각을 기기에 저장하고, 그보다 새로운 공지 수를 탭에 표시
-const NOTICE_SEEN_KEY = "classboard.noticeSeenAt";
+const NOTICE_SEEN_KEY = lsKey("classboard.noticeSeenAt");
 function storedNoticeSeen() {
   try { return localStorage.getItem(NOTICE_SEEN_KEY); } catch { return null; }
 }
@@ -405,7 +410,8 @@ function subscribeNotices() {
   const { collection, onSnapshot } = fb.fs;
   onSnapshot(collection(fb.db, "classboard_notices"),
     (snap) => {
-      notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .filter((n) => (n.board || "") === BOARD_ID); // 사이트별 공지
       noticesLoadFailed = false;
       noticesSnapshotReady = true;
       if (storedNoticeSeen() === null) markNoticesSeen(); // 처음 방문: 지금까지의 공지는 읽은 것으로
@@ -513,7 +519,7 @@ async function saveNotice() {
     if (editingNoticeId) {
       await updateDoc(doc(fb.db, "classboard_notices", editingNoticeId), data);
     } else {
-      await addDoc(collection(fb.db, "classboard_notices"), { ...data, createdAt: Date.now() });
+      await addDoc(collection(fb.db, "classboard_notices"), { ...data, board: BOARD_ID, createdAt: Date.now() });
     }
     $("notice-modal").classList.add("hidden");
     toast("공지가 저장되었습니다 📢");
@@ -665,7 +671,7 @@ function allEvents() {
 
 function subscribeClassEvents() {
   const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "events"),
+  onSnapshot(doc(fb.db, "classboard", `${DOC_PREFIX}events`),
     (snap) => {
       classEvents = (snap.exists() && Array.isArray(snap.data().events)) ? snap.data().events : [];
       if (calLoaded) renderCalendar();
@@ -688,7 +694,7 @@ function openEventModal(id = null, presetDate = null) {
 async function saveClassEvents(next, doneMsg) {
   const { doc, setDoc } = fb.fs;
   try {
-    await setDoc(doc(fb.db, "classboard", "events"), {
+    await setDoc(doc(fb.db, "classboard", `${DOC_PREFIX}events`), {
       events: next,
       updatedAt: new Date().toISOString(),
     });
@@ -1342,7 +1348,7 @@ let svDraft = [];   // 설문 만들기 모달의 질문 목록
 
 function subscribeSurveys() {
   const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "surveys"),
+  onSnapshot(doc(fb.db, "classboard", `${DOC_PREFIX}surveys`),
     (snap) => {
       surveys = (snap.exists() && Array.isArray(snap.data().items)) ? snap.data().items : [];
       if (!surveys.some((s) => s.id === activeSurveyId)) activeSurveyId = null;
@@ -1355,12 +1361,13 @@ function subscribeSurveyResponses() {
   const { collection, onSnapshot, query, orderBy } = fb.fs;
   const q = query(collection(fb.db, "classboard_survey_responses"), orderBy("createdAt", "asc"));
   surveyRespUnsub = onSnapshot(q, (snap) => {
-    surveyResponses = snap.docs.map((d) => ({ rid: d.id, ...d.data() }));
+    surveyResponses = snap.docs.map((d) => ({ rid: d.id, ...d.data() }))
+      .filter((r) => (r.board || "") === BOARD_ID); // 사이트별 응답
     renderSurveys();
   }, (err) => console.error("설문 응답 불러오기 실패", err));
 }
 
-const surveyAnsweredKey = (id) => `classboard.survey.${id}`;
+const surveyAnsweredKey = (id) => lsKey(`classboard.survey.${id}`);
 
 function renderSurveys() {
   const listEl = $("survey-list");
@@ -1467,7 +1474,7 @@ function bindSurveyForm(sv) {
     try {
       const { collection, addDoc, serverTimestamp } = fb.fs;
       await addDoc(collection(fb.db, "classboard_survey_responses"), {
-        surveyId: sv.id, no, name, answers, createdAt: serverTimestamp(),
+        surveyId: sv.id, no, name, answers, board: BOARD_ID, createdAt: serverTimestamp(),
       });
       localStorage.setItem(surveyAnsweredKey(sv.id), "1");
       renderSurveys();
@@ -1560,7 +1567,7 @@ async function deleteSurvey(id) {
 async function saveSurveys() {
   const { doc, setDoc } = fb.fs;
   try {
-    await setDoc(doc(fb.db, "classboard", "surveys"), {
+    await setDoc(doc(fb.db, "classboard", `${DOC_PREFIX}surveys`), {
       items: surveys,
       updatedAt: new Date().toISOString(),
     });
@@ -1744,7 +1751,7 @@ function tmReset() {
 }
 
 // ---- 디데이 (이 기기에만 저장) ----
-const DDAY_KEY = "classboard.ddays";
+const DDAY_KEY = lsKey("classboard.ddays");
 function loadDdays() {
   try { return JSON.parse(localStorage.getItem(DDAY_KEY)) || []; } catch { return []; }
 }
@@ -1865,7 +1872,7 @@ function rollDice() {
 }
 
 // ---- 점수판 (기기별 저장) ----
-const SCORE_KEY = "classboard.scores";
+const SCORE_KEY = lsKey("classboard.scores");
 function loadScores() { try { return JSON.parse(localStorage.getItem(SCORE_KEY)) || []; } catch { return []; } }
 function saveScores(arr) { localStorage.setItem(SCORE_KEY, JSON.stringify(arr)); }
 function renderScores() {
@@ -2252,7 +2259,7 @@ async function sendSecret() {
   try {
     const { collection, addDoc, serverTimestamp } = fb.fs;
     await addDoc(collection(fb.db, "classboard_messages"), {
-      text, createdAt: serverTimestamp(),
+      text, board: BOARD_ID, createdAt: serverTimestamp(),
     });
     $("secret-text").value = "";
     $("secret-count").textContent = "0 / 1000";
@@ -2271,11 +2278,12 @@ function subscribeSecrets() {
   const q = query(collection(fb.db, "classboard_messages"), orderBy("createdAt", "desc"));
   secretsUnsub = onSnapshot(q, (snap) => {
     const list = $("secret-list");
-    if (snap.empty) {
+    const docs = snap.docs.filter((d) => (d.data().board || "") === BOARD_ID); // 사이트별 메시지
+    if (!docs.length) {
       list.innerHTML = `<div class="empty-state">아직 받은 메시지가 없습니다.</div>`;
       return;
     }
-    list.innerHTML = snap.docs.map((d) => {
+    list.innerHTML = docs.map((d) => {
       const m = d.data();
       const when = m.createdAt?.toDate
         ? m.createdAt.toDate().toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })

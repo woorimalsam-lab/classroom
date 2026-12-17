@@ -15,6 +15,11 @@ export const firebaseConfig = {
   measurementId: "G-RN0PNKFEBC",
 };
 
+// 사이트 구분 — 복제본마다 다르게 적어야 데이터가 따로 저장됩니다.
+//   학급공간(원본): ""   |   classroom26: "classroom26"   |   classroom27: "classroom27"
+// 복제본에 원본 파일을 덮어 복사할 때는 이 줄을 지우지 마세요.
+export const BOARD_ID = "";
+
 // 교사(관리자) 구글 계정 — 이 계정으로 로그인해야 공지 작성/익명 메시지 열람 가능
 export const TEACHER_EMAIL = "woorimalsam@gmail.com";
 

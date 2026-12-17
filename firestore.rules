@@ -24,7 +24,8 @@ service cloud.firestore {
     // ---- 학급 게시판: 공개 문서 (학급 일정·설문 문항) ----
     // 출결·명렬표는 여기 두지 않음(아래 classboard_class). 교사는 예전 문서 이전·정리를 위해 전체 접근
     match /classboard/{docId} {
-      allow read: if docId in ['events', 'surveys'] || isTeacher();
+      // events·surveys 는 원본(이름 그대로) 또는 복제본(예: classroom27_events)
+      allow read: if docId.matches('^([A-Za-z0-9]+_)?(events|surveys)$') || isTeacher();
       allow write: if isTeacher();
     }
 
