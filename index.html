@@ -31,6 +31,7 @@
     <button class="navbtn active" data-view="notice"><span class="navicon">📢</span>공지사항<span id="notice-badge" class="nav-badge hidden"></span></button>
     <button class="navbtn" data-view="timetable"><span class="navicon">🕐</span>시간표</button>
     <button class="navbtn" data-view="attendance"><span class="navicon">📋</span>출결</button>
+    <button class="navbtn" data-view="attcheck"><span class="navicon">✍️</span>출결 체크</button>
     <button class="navbtn" data-view="calendar"><span class="navicon">📅</span>일정</button>
     <button class="navbtn" data-view="meal"><span class="navicon">🍽️</span>급식</button>
     <button class="navbtn" data-view="roster"><span class="navicon">📄</span>명렬표</button>
@@ -92,6 +93,36 @@
         </div>
         <div id="att-dayinfo" class="att-dayinfo"></div>
         <div id="att-content"><div class="empty-state">출결 정보를 불러오는 중…</div></div>
+      </div>
+    </section>
+
+    <!-- ============ 출결 체크 (담임 입력 · 학부모 서명) ============ -->
+    <section id="view-attcheck" class="view hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>✍️ 출결 체크</h2>
+          <span id="ac-label" class="muted small"></span>
+        </div>
+        <p class="muted view-desc">
+          🔒 우리 반만 볼 수 있어요. 미인정 결석·지각·조퇴가 있으면 학부모님이 <b>서명</b>해 주세요.
+          서명은 이 게시판에 남습니다.
+        </p>
+        <div class="att-toolbar">
+          <input id="ac-date" type="date" title="날짜" />
+          <select id="ac-period" title="교시">
+            <option value="1">1교시</option>
+            <option value="2">2교시</option>
+            <option value="3">3교시</option>
+            <option value="4">4교시</option>
+            <option value="5">5교시</option>
+            <option value="6">6교시</option>
+            <option value="7">7교시</option>
+          </select>
+          <button id="ac-today" class="btn btn-ghost btn-sm">오늘</button>
+          <span class="spacer"></span>
+          <button id="ac-save" class="btn btn-primary btn-sm hidden">💾 저장</button>
+        </div>
+        <div id="ac-content"><div class="empty-state">출결 체크를 불러오는 중…</div></div>
       </div>
     </section>
 
@@ -467,6 +498,24 @@
         <span class="spacer"></span>
         <button id="nt-cancel" class="btn btn-ghost">취소</button>
         <button id="nt-save" class="btn btn-primary">등록</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 출결 체크 서명 모달 (학부모) -->
+  <div id="sign-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3 id="sign-title">서명</h3>
+      <p class="muted small">
+        손가락이나 마우스로 이름을 적어 주세요. 저장한 서명은 게시판에 남고,
+        지우거나 고쳐야 하면 선생님께 말씀해 주세요.
+      </p>
+      <canvas id="sign-canvas" class="sign-canvas" width="600" height="240"></canvas>
+      <div class="modal-actions">
+        <button id="sign-clear" class="btn btn-ghost">지우기</button>
+        <span class="spacer"></span>
+        <button id="sign-cancel" class="btn btn-ghost">취소</button>
+        <button id="sign-save" class="btn btn-primary">서명 저장</button>
       </div>
     </div>
   </div>

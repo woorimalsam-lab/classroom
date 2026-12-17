@@ -34,7 +34,18 @@ service cloud.firestore {
     match /classboard_class/{docId} {
       allow get: if true;
       allow list: if false;
-      allow write: if isTeacher();
+      // 출결 체크 서명(학부모): '_sign_' 문서를 새로 만들기만 가능, 이미지 크기·형식 제한
+      // 덮어쓰기·삭제는 교사만 가능 (서명을 바꾸거나 지우려면 선생님께 요청)
+      allow create: if isTeacher() || (
+        docId.matches('.*_sign_.*')
+        && request.resource.data.keys().hasOnly(['img', 'signedAt'])
+        && request.resource.data.img is string
+        && (request.resource.data.img.startsWith('data:image/png;base64,')
+            || request.resource.data.img.startsWith('data:image/jpeg;base64,'))
+        && request.resource.data.img.size() <= 300000
+        && request.resource.data.signedAt is number
+      );
+      allow update, delete: if isTeacher();
     }
 
     // ---- 학급 게시판: 교사 전용 (학급 코드·실명 명단·비고) ----

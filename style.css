@@ -177,6 +177,24 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 0.85rem; col
 .notice-date { font-size: 0.76rem; color: var(--muted); }
 .notice-link { text-decoration: none; }
 
+/* ---------- 출결 체크 ---------- */
+.ac-wrap { overflow-x: auto; }
+.ac-table { width: 100%; border-collapse: collapse; font-size: 0.92rem; min-width: 420px; }
+.ac-table th, .ac-table td { padding: 8px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+.ac-table th { font-size: 0.8rem; color: var(--muted); }
+.ac-select { padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: inherit; }
+.ac-badge {
+  font-size: 0.78rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  background: var(--ok-soft); color: var(--ok);
+}
+.ac-badge.absent { background: var(--danger-soft); color: var(--danger); }
+.ac-badge.late, .ac-badge.leave { background: var(--warn-soft); color: var(--warn); }
+.ac-sig { height: 46px; max-width: 150px; object-fit: contain; background: #fff; border: 1px solid var(--line); border-radius: 8px; vertical-align: middle; }
+.sign-canvas {
+  display: block; width: 100%; height: auto; aspect-ratio: 5 / 2;
+  background: #fff; border: 1px dashed var(--muted); border-radius: 10px; touch-action: none;
+}
+
 /* ---------- 출결 ---------- */
 .att-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .datenav { display: flex; align-items: center; gap: 6px; }
