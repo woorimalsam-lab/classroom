@@ -528,6 +528,23 @@
     </div>
   </div>
 
+  <!-- 학생 직접 서명 (교사 기기에서 학생이 바로 서명) -->
+  <div id="direct-sign-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3 id="ds-title">✍️ 학생 직접 서명</h3>
+      <p class="muted small">
+        학생이 이 칸에 직접 이름을 적으면 됩니다. 저장한 서명은 학생 서명 칸에 남아요.
+      </p>
+      <canvas id="ds-canvas" class="sign-canvas" width="600" height="240"></canvas>
+      <div class="modal-actions">
+        <button id="ds-clear" class="btn btn-ghost">지우기</button>
+        <span class="spacer"></span>
+        <button id="ds-cancel" class="btn btn-ghost">취소</button>
+        <button id="ds-save" class="btn btn-primary">서명 저장</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 학생별 서명 링크 (교사용) -->
   <div id="signlink-modal" class="modal hidden">
     <div class="modal-card">

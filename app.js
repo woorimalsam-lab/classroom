@@ -2340,6 +2340,7 @@ let slLoaded = false;
 let slErr = "";
 let slInk = false;    // 서명 칸에 글씨가 한 번이라도 그려졌는지
 
+const ROLES = ["parent", "student"];
 const roleLabel = (role) => (role === "student" ? "학생" : "학부모");
 const roleOf = (v) => (v && v.role === "student" ? "student" : "parent");
 const acDoc = (name) => fb.fs.doc(fb.db, "classboard_attcheck", `${DOC_PREFIX}${name}`);
@@ -2410,10 +2411,12 @@ function renderAttCheck() {
     return;
   }
   // 서명 칸: 저장된 출결이 있을 때만 의미가 있음
-  const signCell = (no, saved, link, role) => {
+  const signCell = (no, saved, link, role, direct = false) => {
     if (!saved) return `<span class="muted small">—</span>`;
     if (link?.img) return `<img class="ac-sig" src="${escapeHtml(link.img)}" alt="${escapeHtml(roleLabel(role))} 서명" /> <button class="btn btn-ghost btn-sm" data-unsign="${no}" data-role="${role}">지우기</button>`;
-    return `<button class="btn btn-primary btn-sm" data-link="${no}" data-role="${role}">🔗 ${link ? "링크 보기" : "링크 만들기"}</button>${link ? ` <span class="muted small">서명 대기</span>` : ""}`;
+    const linkBtn = `<button class="btn btn-primary btn-sm" data-link="${no}" data-role="${role}">🔗 ${link ? "링크 보기" : "링크 만들기"}</button>`;
+    const directBtn = direct ? ` <button class="btn btn-ghost btn-sm" data-direct="${no}">✍️ 직접 서명</button>` : "";
+    return linkBtn + directBtn + (link ? ` <span class="muted small">서명 대기</span>` : "");
   };
   const rows = roster.map((s) => {
     const no = String(s.no);
@@ -2426,7 +2429,7 @@ function renderAttCheck() {
          </select>`;
     return `<tr><td>${s.no}</td><td>${name}</td><td>${select}</td>`
       + `<td>${signCell(no, saved, byRole.parent, "parent")}</td>`
-      + `<td>${signCell(no, saved, byRole.student, "student")}</td></tr>`;
+      + `<td>${signCell(no, saved, byRole.student, "student", true)}</td></tr>`;
   }).join("");
   const note = acDirty
     ? `<p class="muted small" style="margin-top:10px;">바뀐 내용이 있어요. 💾 저장을 눌러 주세요.</p>`
@@ -2473,13 +2476,10 @@ async function acSave() {
 }
 
 // ---- 교사: 학생별 서명 링크 (학부모용·학생용 따로) ----
-async function acLinkFor(no, role = "parent") {
-  if (!isTeacher) return;
+async function acCreateLink(no, role) {
   const key = String(no);
-  const existing = acLinks[key]?.[role];
-  if (existing) return openLinkModal(no, existing.id, role);
   const s = roster.find((x) => String(x.no) === key);
-  if (!s || !acMarks[key]) { toast("출결을 고르고 💾 저장한 뒤 링크를 만들어 주세요"); return; }
+  if (!s || !acMarks[key]) { toast("출결을 고르고 💾 저장한 뒤 링크를 만들어 주세요"); return null; }
   const token = randomToken();
   try {
     // 화면에는 가린 이름만 저장 (서명 링크를 연 사람이 실명을 보지 않도록)
@@ -2487,10 +2487,66 @@ async function acLinkFor(no, role = "parent") {
       board: BOARD_ID, date: acDate, period: acPeriod, no: s.no,
       name: maskName(s.name), status: acMarks[key], role, createdAt: new Date().toISOString(),
     });
-    openLinkModal(no, token, role);
+    return token;
   } catch (e) {
     console.error(e);
     toast("서명 링크를 만들지 못했습니다 — 교사 로그인과 Firestore 규칙을 확인해 주세요", 5000);
+    return null;
+  }
+}
+
+async function acLinkFor(no, role = "parent") {
+  if (!isTeacher) return;
+  const existing = acLinks[String(no)]?.[role];
+  if (existing) return openLinkModal(no, existing.id, role);
+  const token = await acCreateLink(no, role);
+  if (token) openLinkModal(no, token, role);
+}
+
+// 교사 기기에서 학생이 직접 서명: 학생 서명 링크(없으면 만듦)에 바로 저장
+async function acDirectSign(no) {
+  if (!isTeacher) return;
+  const link = acLinks[String(no)]?.student;
+  if (link?.img) { toast("이미 학생 서명이 있어요. 먼저 지워 주세요."); return; }
+  const token = link?.id || (await acCreateLink(no, "student"));
+  if (!token) return;
+  dsOpen(no, token);
+}
+
+let dsTarget = null;  // 직접 서명 중인 {token, no}
+let dsInk = false;
+let dsPad = null;
+
+function dsOpen(no, token) {
+  const s = roster.find((x) => String(x.no) === String(no));
+  dsTarget = { token, no: String(no) };
+  dsInk = false;
+  dsPad.clear();
+  $("ds-title").textContent = `✍️ ${no}번 ${s?.name || ""} · 학생 직접 서명 · ${acLabel()}`;
+  $("direct-sign-modal").classList.remove("hidden");
+}
+
+function dsClose() {
+  $("direct-sign-modal").classList.add("hidden");
+  dsTarget = null;
+}
+
+async function dsSave() {
+  if (!dsTarget) return;
+  if (!dsInk) { toast("서명을 먼저 해 주세요 ✍️"); return; }
+  if (acLinks[dsTarget.no]?.student?.img) { toast("이미 학생 서명이 있어요. 먼저 지워 주세요."); return; }
+  const btn = $("ds-save");
+  btn.disabled = true;
+  try {
+    await fb.fs.updateDoc(signLinkDoc(dsTarget.token),
+      { img: exportSignImage($("ds-canvas")), signedAt: Date.now() });
+    toast("학생 서명을 저장했습니다 ✍️");
+    dsClose();
+  } catch (e) {
+    console.error(e);
+    toast("저장하지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -2674,8 +2730,8 @@ async function saveSignLink() {
   }
 }
 
-function bindSignPad() {
-  const c = $("sl-canvas");
+// 서명 칸 공통: 손가락·마우스로 그리기. 글씨가 한 번이라도 그려지면 onInk 호출
+function attachPad(c, onInk) {
   clearSignPad(c);
   let drawing = false;
   let last = null;
@@ -2694,12 +2750,17 @@ function bindSignPad() {
     g.lineTo(x, y);
     g.stroke();
     last = [x, y];
-    slInk = true;
+    onInk();
   });
   const endDraw = () => { drawing = false; };
   c.addEventListener("pointerup", endDraw);
   c.addEventListener("pointercancel", endDraw);
-  $("sl-clear").addEventListener("click", () => { clearSignPad(c); slInk = false; });
+  return { clear: () => clearSignPad(c) };
+}
+
+function bindSignPad() {
+  const pad = attachPad($("sl-canvas"), () => { slInk = true; });
+  $("sl-clear").addEventListener("click", () => { pad.clear(); slInk = false; });
   $("sl-save").addEventListener("click", saveSignLink);
 }
 
@@ -2724,6 +2785,8 @@ function bindAttCheck() {
   const wrap = $("ac-content");
   wrap.addEventListener("change", acOnSelect);
   wrap.addEventListener("click", (e) => {
+    const directBtn = e.target.closest("[data-direct]");
+    if (directBtn) return acDirectSign(directBtn.dataset.direct);
     const linkBtn = e.target.closest("[data-link]");
     if (linkBtn) return acLinkFor(linkBtn.dataset.link, linkBtn.dataset.role || "parent");
     const unsignBtn = e.target.closest("[data-unsign]");
@@ -2738,6 +2801,10 @@ function bindAttCheck() {
   });
 
   bindSignPad();
+  dsPad = attachPad($("ds-canvas"), () => { dsInk = true; });
+  $("ds-clear").addEventListener("click", () => { dsPad.clear(); dsInk = false; });
+  $("ds-cancel").addEventListener("click", dsClose);
+  $("ds-save").addEventListener("click", dsSave);
 }
 
 function bindEvents() {
