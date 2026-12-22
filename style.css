@@ -196,6 +196,7 @@ body.signlink-mode nav,
 body.signlink-mode footer { display: none !important; }
 body.signlink-mode .view:not(#view-signlink) { display: none !important; }
 .sl-title { font-weight: 700; font-size: 1.05rem; }
+.sl-role { font-size: 0.95rem; color: var(--muted); margin-bottom: 6px; }
 .sl-student { font-size: 1.4rem; font-weight: 800; margin: 6px 0 10px; }
 .sl-sig-img { display: block; width: 100%; max-width: 480px; background: #fff; border: 1px solid var(--line); border-radius: 10px; margin: 10px 0; }
 

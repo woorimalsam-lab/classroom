@@ -105,7 +105,7 @@
         </div>
         <p class="muted view-desc">
           🔒 출결 기록은 선생님만 볼 수 있어요. 미인정 결석·지각·조퇴가 있으면 학생마다 <b>서명 링크</b>를 만들어
-          그 학생의 학부모님께만 보내 주세요. 학부모님은 링크에서 자녀 줄에만 서명할 수 있어요.
+          학부모님과 학생 본인에게 각각 보내 주세요. 링크를 연 분은 자녀 줄에만 서명할 수 있어요.
         </p>
         <div class="att-toolbar" id="ac-toolbar">
           <input id="ac-date" type="date" title="날짜" />
@@ -532,7 +532,7 @@
   <div id="signlink-modal" class="modal hidden">
     <div class="modal-card">
       <h3 id="signlink-title">✍️ 서명 링크</h3>
-      <p class="muted small">
+      <p id="signlink-desc" class="muted small">
         이 링크는 <b>그 학생의 학부모님께만</b> 보내 주세요. 링크를 연 분은 자녀의 출결 기록과 서명만 볼 수 있어요.
       </p>
       <label>링크
