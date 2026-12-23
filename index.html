@@ -123,6 +123,21 @@
           <button id="ac-save" class="btn btn-primary btn-sm hidden">💾 저장</button>
         </div>
         <div id="ac-content"><div class="empty-state">출결 체크를 불러오는 중…</div></div>
+        <div id="ac-extra" class="hidden"></div>
+        <div id="ac-report" class="report-panel hidden">
+          <h3>📊 기간별 기록 · 학생별 누계 <span class="muted small">(선생님만 볼 수 있어요)</span></h3>
+          <div class="att-toolbar">
+            <input id="rp-start" type="date" title="시작일" />
+            <span class="muted small">~</span>
+            <input id="rp-end" type="date" title="끝일" />
+            <button id="rp-month" class="btn btn-ghost btn-sm">이번 달</button>
+            <button id="rp-load" class="btn btn-primary btn-sm">불러오기</button>
+            <span class="spacer"></span>
+            <button id="rp-csv" class="btn btn-ghost btn-sm">📥 CSV 저장</button>
+            <button id="rp-print" class="btn btn-ghost btn-sm">🖨️ 인쇄</button>
+          </div>
+          <div id="rp-content"></div>
+        </div>
       </div>
     </section>
 
@@ -135,7 +150,7 @@
         <div id="sl-info"></div>
         <div id="sl-msg" class="empty-state hidden"></div>
         <div id="sl-sign-area" class="hidden">
-          <p class="muted view-desc">
+          <p id="sl-sign-desc" class="muted view-desc">
             확인하셨다면 손가락이나 마우스로 <b>이름</b>을 적어 주세요. 저장한 서명은 선생님 화면에 남습니다.
           </p>
           <canvas id="sl-canvas" class="sign-canvas" width="600" height="240"></canvas>
@@ -516,6 +531,9 @@
       <label>제출 서류 / 준비물 (선택, 쉼표로 구분)
         <input id="nt-items" type="text" placeholder="예: 확인서 원본, 학부모 동의서" />
       </label>
+      <label class="checkbox-row">
+        <input id="nt-confirm" type="checkbox" /> ✍️ 학부모 확인 서명 받기 (링크로 보내서 이름을 받아요)
+      </label>
       <label>관련 링크 (선택, 구글폼·드라이브 주소)
         <input id="nt-link" type="text" inputmode="url" placeholder="예: https://forms.gle/..." />
       </label>
@@ -546,12 +564,28 @@
   </div>
 
   <!-- 학생별 서명 링크 (교사용) -->
+  <!-- 공지 확인 서명 현황 (교사용) -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <h3 id="cf-title">✍️ 확인 서명</h3>
+      <p id="cf-summary" class="muted small"></p>
+      <div id="cf-content"></div>
+      <div class="modal-actions">
+        <button id="cf-bulk" class="btn btn-ghost btn-sm">🔗 확인 링크 전체 만들기</button>
+        <button id="cf-copy" class="btn btn-ghost btn-sm">📋 미서명 링크 복사</button>
+        <span class="spacer"></span>
+        <button id="cf-close" class="btn btn-primary">닫기</button>
+      </div>
+    </div>
+  </div>
+
   <div id="signlink-modal" class="modal hidden">
     <div class="modal-card">
       <h3 id="signlink-title">✍️ 서명 링크</h3>
       <p id="signlink-desc" class="muted small">
         이 링크는 <b>그 학생의 학부모님께만</b> 보내 주세요. 링크를 연 분은 자녀의 출결 기록과 서명만 볼 수 있어요.
       </p>
+      <p id="signlink-meta" class="muted small"></p>
       <label>링크
         <input id="signlink-url" type="text" readonly />
       </label>
@@ -665,5 +699,7 @@
 
   <div id="toast" class="toast hidden"></div>
   <script type="module" src="app.js"></script>
+  <!-- 인쇄할 때만 보이는 영역 -->
+  <div id="print-area"></div>
 </body>
 </html>

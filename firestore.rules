@@ -46,14 +46,21 @@ service cloud.firestore {
 
     // ---- 학급 게시판: 학부모 서명 링크 (학생 한 명당 문서 하나) ----
     // 주소의 토큰(무작위 문자열)을 아는 사람만 그 한 줄을 읽을 수 있음. 목록 조회는 교사만
-    // 학부모는 아직 서명이 없을 때 서명 이미지(img)와 서명 시각(signedAt)만 한 번 쓸 수 있음
+    // 학부모는 아직 서명이 없고 기간이 남았을 때 서명 이미지(img)와 서명 시각(signedAt)만 한 번 쓸 수 있음
     // 링크 만들기·없애기, 출결 상태 바꾸기, 서명 지우기는 교사만
     match /classboard_signlink/{token} {
-      allow get: if true;
+      // 만료일(expiresAt)이 지난 링크는 열리지 않음. 만료일이 없는 예전 링크는 그대로 열림
+      function linkOpen() {
+        return resource == null
+          || !('expiresAt' in resource.data)
+          || request.time.toMillis() < resource.data.expiresAt;
+      }
+      allow get: if isTeacher() || linkOpen();
       allow list: if isTeacher();
       allow create, delete: if isTeacher();
       allow update: if isTeacher() || (
-        !('img' in resource.data)
+        linkOpen()
+        && !('img' in resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['img', 'signedAt'])
         && request.resource.data.img is string
         && request.resource.data.img.matches('^data:image/(png|jpeg);base64,[A-Za-z0-9+/=]+$')

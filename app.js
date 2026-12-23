@@ -91,7 +91,16 @@ async function initFirebase() {
   const authMod = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js");
   const fsMod = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
   const app = appMod.initializeApp(firebaseConfig);
-  fb = { auth: authMod.getAuth(app), db: fsMod.getFirestore(app), authMod, fs: fsMod };
+  // 인터넷이 약할 때도 본 공지·출결을 읽을 수 있게 기기에 저장 (IndexedDB를 못 쓰면 기존 방식)
+  let db;
+  try {
+    db = fsMod.initializeFirestore(app, typeof indexedDB === "undefined" ? {} : {
+      localCache: fsMod.persistentLocalCache({ tabManager: fsMod.persistentMultipleTabManager() }),
+    });
+  } catch {
+    db = fsMod.getFirestore(app);
+  }
+  fb = { auth: authMod.getAuth(app), db, authMod, fs: fsMod };
 
   authMod.onAuthStateChanged(fb.auth, (user) => {
     isTeacher = !!user && user.email === TEACHER_EMAIL;
@@ -472,21 +481,25 @@ function renderNotices() {
       ? `<a class="btn btn-ghost btn-sm notice-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">🔗 관련 링크 열기</a>` : "";
     const editBtn = isTeacher
       ? `<button class="btn btn-ghost btn-sm" data-edit="${n.id}">✏️ 수정</button>` : "";
+    const confirmBtn = isTeacher && n.confirm
+      ? `<button class="btn btn-ghost btn-sm" data-confirm="${n.id}">✍️ 확인 현황</button>` : "";
     return `<div class="notice-card ${n.pinned ? "pinned" : ""}">
       <div class="notice-top">
         <span class="notice-title">${n.pinned ? "📌 " : ""}${escapeHtml(n.title)}</span>
-        ${ddayChip(n.deadline)}
+        ${n.confirm ? '<span class="confirm-chip">✍️ 확인 서명</span>' : ""}${ddayChip(n.deadline)}
       </div>
       <div class="notice-body">${escapeHtml(n.body)}</div>
       ${items}
       <div class="notice-foot">
         <span class="notice-date">${created} 등록</span>
-        <span class="spacer"></span>${linkBtn}${editBtn}
+        <span class="spacer"></span>${confirmBtn}${linkBtn}${editBtn}
       </div>
     </div>`;
   }).join("");
   list.querySelectorAll("[data-edit]").forEach((b) =>
     b.addEventListener("click", () => openNoticeModal(b.dataset.edit)));
+  list.querySelectorAll("[data-confirm]").forEach((b) =>
+    b.addEventListener("click", () => openConfirm(b.dataset.confirm)));
 }
 
 function openNoticeModal(id = null) {
@@ -499,6 +512,7 @@ function openNoticeModal(id = null) {
   $("nt-items").value = (n?.items || []).join(", ");
   $("nt-link").value = n?.link || "";
   $("nt-pinned").checked = !!n?.pinned;
+  $("nt-confirm").checked = !!n?.confirm;
   $("nt-delete").classList.toggle("hidden", !n);
   $("nt-save").textContent = n ? "저장" : "등록";
   $("notice-modal").classList.remove("hidden");
@@ -517,6 +531,7 @@ async function saveNotice() {
     items: $("nt-items").value.split(",").map((s) => s.trim()).filter(Boolean),
     link: link || null,
     pinned: $("nt-pinned").checked,
+    confirm: $("nt-confirm").checked,
   };
   const { doc, collection, addDoc, updateDoc } = fb.fs;
   try {
@@ -2383,9 +2398,10 @@ function subscribeAttCheck() {
       acLinks = {};
       snap.forEach((d) => {
         const v = d.data();
-        const no = String(v.no);
-        acLinks[no] = acLinks[no] || {};
-        acLinks[no][roleOf(v)] = { id: d.id, status: v.status || "", img: v.img || null, signedAt: v.signedAt || null };
+        keepBest(acLinks, String(v.no), roleOf(v), {
+          id: d.id, status: v.status || "", img: v.img || null, signedAt: v.signedAt || null,
+          createdAt: v.createdAt || "", expiresAt: v.expiresAt || null,
+        });
       });
       renderAttCheck();
     },
@@ -2396,6 +2412,7 @@ function subscribeAttCheck() {
 function renderAttCheck() {
   const wrap = $("ac-content");
   if (!wrap) return;
+  renderAttExtra();
   $("ac-toolbar").classList.toggle("hidden", !isTeacher);
   $("ac-save").classList.toggle("hidden", !(isTeacher && roster.length));
   if (!isTeacher) {
@@ -2414,9 +2431,10 @@ function renderAttCheck() {
   const signCell = (no, saved, link, role, direct = false) => {
     if (!saved) return `<span class="muted small">—</span>`;
     if (link?.img) return `<img class="ac-sig" src="${escapeHtml(link.img)}" alt="${escapeHtml(roleLabel(role))} 서명" /> <button class="btn btn-ghost btn-sm" data-unsign="${no}" data-role="${role}">지우기</button>`;
-    const linkBtn = `<button class="btn btn-primary btn-sm" data-link="${no}" data-role="${role}">🔗 ${link ? "링크 보기" : "링크 만들기"}</button>`;
+    const open = linkIsOpen(link);
+    const linkBtn = `<button class="btn btn-primary btn-sm" data-link="${no}" data-role="${role}">🔗 ${open ? "링크 보기" : link ? "새 링크 만들기" : "링크 만들기"}</button>`;
     const directBtn = direct ? ` <button class="btn btn-ghost btn-sm" data-direct="${no}">✍️ 직접 서명</button>` : "";
-    return linkBtn + directBtn + (link ? ` <span class="muted small">서명 대기</span>` : "");
+    return linkBtn + directBtn + (open ? ` <span class="muted small">서명 대기</span>` : link ? ` <span class="muted small">기간 지남</span>` : "");
   };
   const rows = roster.map((s) => {
     const no = String(s.no);
@@ -2483,10 +2501,7 @@ async function acCreateLink(no, role) {
   const token = randomToken();
   try {
     // 화면에는 가린 이름만 저장 (서명 링크를 연 사람이 실명을 보지 않도록)
-    await fb.fs.setDoc(signLinkDoc(token), {
-      board: BOARD_ID, date: acDate, period: acPeriod, no: s.no,
-      name: maskName(s.name), status: acMarks[key], role, createdAt: new Date().toISOString(),
-    });
+    await fb.fs.setDoc(signLinkDoc(token), attLinkData(s, role));
     return token;
   } catch (e) {
     console.error(e);
@@ -2498,7 +2513,7 @@ async function acCreateLink(no, role) {
 async function acLinkFor(no, role = "parent") {
   if (!isTeacher) return;
   const existing = acLinks[String(no)]?.[role];
-  if (existing) return openLinkModal(no, existing.id, role);
+  if (linkIsOpen(existing)) return openLinkModal(no, existing.id, role);
   const token = await acCreateLink(no, role);
   if (token) openLinkModal(no, token, role);
 }
@@ -2508,7 +2523,7 @@ async function acDirectSign(no) {
   if (!isTeacher) return;
   const link = acLinks[String(no)]?.student;
   if (link?.img) { toast("이미 학생 서명이 있어요. 먼저 지워 주세요."); return; }
-  const token = link?.id || (await acCreateLink(no, "student"));
+  const token = linkIsOpen(link) ? link.id : await acCreateLink(no, "student");
   if (!token) return;
   dsOpen(no, token);
 }
@@ -2548,22 +2563,6 @@ async function dsSave() {
   } finally {
     btn.disabled = false;
   }
-}
-
-async function openLinkModal(no, token, role = "parent") {
-  const s = roster.find((x) => String(x.no) === String(no));
-  linkModal = { token, no: String(no), role };
-  const url = signLinkUrl(token);
-  $("signlink-title").textContent = `✍️ ${no}번 ${s?.name || ""} · ${roleLabel(role)} 서명 링크 · ${acLabel()}`;
-  $("signlink-desc").textContent = role === "student"
-    ? "이 링크는 그 학생 본인에게만 보내 주세요. 링크를 연 학생은 자기 출결 상태와 서명만 볼 수 있어요."
-    : "이 링크는 그 학생의 학부모님께만 보내 주세요. 링크를 연 분은 자녀의 출결 기록과 서명만 볼 수 있어요.";
-  $("signlink-url").value = url;
-  $("signlink-qr").innerHTML = "";
-  $("signlink-revoke").classList.toggle("hidden", !!acLinks[String(no)]?.[role]?.img);
-  $("signlink-modal").classList.remove("hidden");
-  try { await ensureQRLib(); } catch (e) { toast(e.message); return; }
-  new QRCode($("signlink-qr"), { text: url, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
 }
 
 function closeLinkModal() {
@@ -2638,47 +2637,13 @@ function subscribeSignLink() {
     },
     (err) => {
       console.error("서명 링크 불러오기 실패", err);
-      slErr = "서명 링크를 불러오지 못했어요. 잠시 후 다시 열어 주세요.";
+      slErr = err?.code === "permission-denied"
+        ? "이 서명 링크는 기간이 지났거나 더 이상 열 수 없어요.<br/>선생님께 새 링크를 받아 주세요."
+        : "서명 링크를 불러오지 못했어요. 잠시 후 다시 열어 주세요.";
       slLoaded = true;
       slData = null;
       renderSignLink();
     });
-}
-
-function renderSignLink() {
-  const info = $("sl-info");
-  const msg = $("sl-msg");
-  const area = $("sl-sign-area");
-  const done = $("sl-signed");
-  const show = (el, on) => el.classList.toggle("hidden", !on);
-  if (!slLoaded) {
-    info.innerHTML = "";
-    msg.textContent = "불러오는 중…";
-    show(msg, true); show(area, false); show(done, false);
-    return;
-  }
-  if (!slData) {
-    info.innerHTML = "";
-    msg.innerHTML = slErr || "이 서명 링크를 찾을 수 없어요.<br/>선생님께 새 링크를 받아 주세요.";
-    show(msg, true); show(area, false); show(done, false);
-    return;
-  }
-  const d = slData;
-  const role = roleOf(d);
-  const status = AC_STATUSES.includes(d.status) ? d.status : "";
-  info.innerHTML = `<div class="sl-title">${escapeHtml(dayLabel(d.date, d.period))}</div>
-    <div class="sl-student">${escapeHtml(String(d.no))}번 ${escapeHtml(d.name || "")}</div>
-    <div class="sl-role">${roleLabel(role)} 서명</div>
-    ${status ? `<span class="ac-badge ${AC_CLASS[status]}">${status}</span>` : ""}`;
-  if (!status) {
-    msg.textContent = "이 날짜·교시에는 미인정 출결 기록이 없어요. 서명하지 않으셔도 됩니다.";
-    show(msg, true); show(area, false); show(done, false);
-  } else if (d.img) {
-    $("sl-sig-img").src = d.img;
-    show(msg, false); show(area, false); show(done, true);
-  } else {
-    show(msg, false); show(area, true); show(done, false);
-  }
 }
 
 // ---- 서명 칸(캔버스) ----
@@ -2764,6 +2729,528 @@ function bindSignPad() {
   $("sl-save").addEventListener("click", saveSignLink);
 }
 
+// ============================================================
+//  서명 링크 공통: 만료일, 보내기, 인쇄 (출결·공지 확인 서명에서 같이 씀)
+//  - 서명 링크에는 만료일(expiresAt)이 있음. 지난 링크는 열리지 않음 (규칙에서도 막음)
+//  - 만료일이 없는 예전 링크는 지금처럼 계속 열림
+// ============================================================
+const LINK_DAYS = 30;                       // 출결 서명 링크: 만든 날부터 30일
+const DAY_MS = 24 * 60 * 60 * 1000;
+const linkIsOpen = (v) => !!v && (!v.expiresAt || Date.now() < v.expiresAt);
+// 같은 학생·역할 링크가 여럿이면 고르는 순서: 서명 있음 > 열림 > 최신
+const linkRank = (v) => (v.img ? 2 : 0) + (linkIsOpen(v) ? 1 : 0);
+const fmtDay = (ms) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()}`;
+};
+
+function keepBest(map, no, role, link) {
+  map[no] = map[no] || {};
+  const cur = map[no][role];
+  if (!cur) { map[no][role] = link; return; }
+  const a = linkRank(link);
+  const b = linkRank(cur);
+  if (a > b || (a === b && (link.createdAt || "") > (cur.createdAt || ""))) map[no][role] = link;
+}
+
+function linkMetaText(link) {
+  if (!link || !link.createdAt) return "";
+  const made = fmtDay(new Date(link.createdAt).getTime());
+  const until = !link.expiresAt
+    ? "만료 없음"
+    : linkIsOpen(link) ? `${fmtDay(link.expiresAt)}까지 열림` : "⌛ 기간이 지났어요 — 새 링크를 만들어 주세요";
+  return `만든 날 ${made} · ${until}`;
+}
+
+// 출결 서명 링크 한 장의 내용. 이름은 가린 형태로만 저장
+function attLinkData(s, role) {
+  const now = Date.now();
+  return {
+    board: BOARD_ID, date: acDate, period: acPeriod, no: s.no, name: maskName(s.name),
+    status: acMarks[String(s.no)] || "", role,
+    createdAt: new Date(now).toISOString(), expiresAt: now + LINK_DAYS * DAY_MS,
+  };
+}
+
+// 공지 확인 서명 링크 한 장의 내용 (학부모). 마감이 있으면 마감 뒤 7일까지 열림
+function noticeLinkData(s, notice) {
+  const now = Date.now();
+  const afterDeadline = notice.deadline ? parseYmd(notice.deadline).getTime() + 7 * DAY_MS : 0;
+  return {
+    board: BOARD_ID, kind: "notice", noticeId: notice.id, title: String(notice.title || "").slice(0, 100),
+    deadline: notice.deadline || null, no: s.no, name: maskName(s.name), role: "parent",
+    createdAt: new Date(now).toISOString(), expiresAt: Math.max(now + LINK_DAYS * DAY_MS, afterDeadline),
+  };
+}
+
+// 열려 있는 링크가 있으면 그 토큰을, 없으면 새로 만들어 토큰을 돌려줌 (실패하면 null)
+async function openOrCreateLink(no, role) {
+  const cur = acLinks[String(no)]?.[role];
+  if (linkIsOpen(cur)) return cur.id;
+  return acCreateLink(no, role);
+}
+
+// 학부모에게 링크 보내기: 휴대폰은 문자·카톡 공유창, 그 밖에는 보낼 내용을 복사
+async function shareLink(url, text) {
+  const body = `${text}\n${url}`;
+  if (navigator.share) {
+    try { await navigator.share({ text: body }); return; }
+    catch (e) { if (e && e.name === "AbortError") return; }
+  }
+  try {
+    await navigator.clipboard.writeText(body);
+    toast("보낼 내용을 복사했습니다 📋 문자·카톡에 붙여넣어 주세요", 4000);
+  } catch {
+    toast("자동 복사가 막혀 있어요 — 링크를 직접 복사해 주세요", 4000);
+  }
+}
+
+// 인쇄용 영역(#print-area)만 남기고 인쇄. 끝나면 원래 화면으로 돌아감
+function printArea() {
+  document.body.classList.add("printing");
+  const done = () => {
+    document.body.classList.remove("printing");
+    window.removeEventListener("afterprint", done);
+  };
+  window.addEventListener("afterprint", done);
+  window.print();
+}
+
+// ---- 출결: 아직 서명하지 않은 학부모 명단, 전체 링크 만들기, QR 인쇄, 기간 지난 링크 정리 ----
+async function acSendLink(no, role) {
+  if (!isTeacher) return;
+  const s = roster.find((x) => String(x.no) === String(no));
+  const token = await openOrCreateLink(no, role);
+  if (!token) return;
+  await shareLink(signLinkUrl(token),
+    `[우리 반] ${acLabel()} · ${no}번 ${s?.name || ""} ${roleLabel(role)} 서명 요청입니다. 링크를 열어 확인하고 이름을 적어 주세요.`);
+}
+
+// 출결이 저장된 학생 중 열린 학부모 링크가 없는 학생에게 한꺼번에 링크를 만듦
+async function acBulkLinks() {
+  if (!isTeacher) return;
+  const targets = roster.filter((s) => acMarks[String(s.no)] && !linkIsOpen(acLinks[String(s.no)]?.parent));
+  if (!targets.length) { toast("새로 만들 학부모 링크가 없어요"); return; }
+  try {
+    const batch = fb.fs.writeBatch(fb.db);
+    targets.forEach((s) => batch.set(signLinkDoc(randomToken()), attLinkData(s, "parent")));
+    await batch.commit();
+    toast(`학부모 링크 ${targets.length}개를 만들었습니다 🔗`);
+  } catch (e) {
+    console.error(e);
+    toast("링크를 만들지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+// 기간이 지난 링크 중 서명이 없는 것만 지움. 서명이 저장된 링크는 기록으로 남김
+async function acCleanExpired() {
+  if (!isTeacher) return;
+  try {
+    const { getDocs, query, collection, where, writeBatch } = fb.fs;
+    const snap = await getDocs(query(collection(fb.db, "classboard_signlink"), where("expiresAt", "<", Date.now())));
+    const targets = [];
+    snap.forEach((d) => {
+      const v = d.data();
+      if (v.board === BOARD_ID && !v.img) targets.push(d.id);
+    });
+    if (!targets.length) { toast("지울 기간 지난 링크가 없어요"); return; }
+    if (!confirm(`기간이 지난 서명 링크 ${targets.length}개를 지울까요?\n서명이 저장된 링크는 지우지 않아요.`)) return;
+    const batch = writeBatch(fb.db);
+    targets.forEach((id) => batch.delete(signLinkDoc(id)));
+    await batch.commit();
+    toast(`기간 지난 링크 ${targets.length}개를 지웠습니다`);
+  } catch (e) {
+    console.error(e);
+    toast("정리하지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+async function acPrintQr() {
+  if (!isTeacher) return;
+  const items = roster
+    .filter((s) => acMarks[String(s.no)])
+    .map((s) => ({ s, link: acLinks[String(s.no)]?.parent }))
+    .filter((x) => linkIsOpen(x.link) && !x.link.img);
+  if (!items.length) { toast("먼저 🔗 학부모 링크 전체 만들기를 눌러 주세요 (서명 안 한 학생만 인쇄돼요)"); return; }
+  try { await ensureQRLib(); } catch (e) { toast(e.message); return; }
+  $("print-area").innerHTML = `<h2>${escapeHtml(acLabel())} · 학부모 서명 QR</h2>
+    <p class="muted small">QR을 읽으면 그 학생의 서명 화면이 열립니다. 학생별로 잘라서 해당 가정에 전해 주세요.</p>
+    <div class="qr-grid">${items.map((x, i) => `<div class="qr-card"><div id="pqr-${i}"></div><b>${x.s.no}번 ${escapeHtml(x.s.name)}</b></div>`).join("")}</div>`;
+  items.forEach((x, i) => new QRCode($(`pqr-${i}`), {
+    text: signLinkUrl(x.link.id), width: 130, height: 130, correctLevel: QRCode.CorrectLevel.M,
+  }));
+  printArea();
+}
+
+// 출결 화면 아래: 아직 서명하지 않은 학부모 명단과 한꺼번에 처리하는 버튼
+function renderAttExtra() {
+  const on = isTeacher && roster.length > 0;
+  const report = $("ac-report");
+  if (report) report.classList.toggle("hidden", !on);
+  const box = $("ac-extra");
+  if (!box) return;
+  box.classList.toggle("hidden", !on);
+  if (!on) { box.innerHTML = ""; return; }
+  const saved = roster.filter((s) => acMarks[String(s.no)]);
+  const missing = saved.filter((s) => !acLinks[String(s.no)]?.parent?.img);
+  const items = missing.map((s) => {
+    const no = String(s.no);
+    const open = linkIsOpen(acLinks[no]?.parent);
+    return `<li><span>${s.no}번 ${escapeHtml(s.name)}</span>
+      <span class="ac-badge ${AC_CLASS[acMarks[no]]}">${acMarks[no]}</span>
+      <span class="spacer"></span>
+      <button class="btn btn-primary btn-sm" data-share="${no}" data-role="parent">📤 ${open ? "다시 보내기" : "링크 만들어 보내기"}</button></li>`;
+  }).join("");
+  box.innerHTML = `<div class="report-panel">
+      <h3>📨 아직 서명하지 않은 학부모 ${missing.length}명 <span class="muted small">(출결 입력 ${saved.length}명 중)</span></h3>
+      ${missing.length ? `<ul class="todo-list">${items}</ul>` : `<p class="muted small">모두 서명했어요 ✅</p>`}
+      <div class="att-toolbar">
+        <button class="btn btn-ghost btn-sm" data-act="bulk">🔗 학부모 링크 전체 만들기</button>
+        <button class="btn btn-ghost btn-sm" data-act="qr">🖨️ 학부모 QR 인쇄</button>
+        <button class="btn btn-ghost btn-sm" data-act="clean">🧹 기간 지난 링크 정리</button>
+      </div>
+    </div>`;
+}
+
+// ---- 교사: 기간별 기록과 학생별 누계 (내보내기·인쇄) ----
+let rpData = null;
+
+function rpMonthRange(base = todayStr()) {
+  const [y, m] = base.split("-").map(Number);
+  const pad = (n) => String(n).padStart(2, "0");
+  const last = new Date(y, m, 0).getDate();
+  return [`${y}-${pad(m)}-01`, `${y}-${pad(m)}-${pad(last)}`];
+}
+
+const sigState = (v) => (!v ? "링크없음" : v.img ? "서명함" : "대기");
+const sigTime = (v) => (v && v.img && v.signedAt ? new Date(v.signedAt).toLocaleString("ko-KR") : "");
+
+// 불러온 문서 목록으로 기간 안의 기록과 학생별 누계를 만듦 (화면과 무관한 계산)
+// attDocs: {id, date, period, marks}, linkDocs: 서명 링크 문서, students: 명단
+function rpBuild(start, end, attDocs, linkDocs, students) {
+  const prefix = `${DOC_PREFIX}check_`;
+  const sigs = new Map();
+  for (const v of linkDocs) {
+    if (v.board !== BOARD_ID || v.kind === "notice" || !v.date) continue;
+    const key = `${v.date}|${v.period}|${v.no}|${roleOf(v)}`;
+    const prev = sigs.get(key);
+    if (!prev || linkRank(v) > linkRank(prev)
+      || (linkRank(v) === linkRank(prev) && (v.createdAt || "") > (prev.createdAt || ""))) sigs.set(key, v);
+  }
+  const rows = [];
+  for (const doc of attDocs) {
+    if (!String(doc.id).startsWith(prefix) || doc.date < start || doc.date > end) continue;
+    for (const [no, st] of Object.entries(doc.marks || {})) {
+      if (!AC_STATUSES.includes(st)) continue;
+      const base = `${doc.date}|${doc.period}|${no}`;
+      const p = sigs.get(`${base}|parent`);
+      const s = sigs.get(`${base}|student`);
+      rows.push({
+        date: doc.date, period: String(doc.period), no: String(no),
+        name: students.find((x) => String(x.no) === String(no))?.name || "",
+        status: st,
+        parent: sigState(p), parentAt: sigTime(p),
+        student: sigState(s), studentAt: sigTime(s),
+      });
+    }
+  }
+  rows.sort((a, b) => a.date.localeCompare(b.date) || Number(a.period) - Number(b.period) || Number(a.no) - Number(b.no));
+  const totals = [...students].sort((a, b) => a.no - b.no).map((s) => {
+    const mine = rows.filter((r) => r.no === String(s.no));
+    const count = (st) => mine.filter((r) => r.status === st).length;
+    return {
+      no: String(s.no), name: s.name,
+      absent: count("미인정결석"), late: count("미인정지각"), leave: count("미인정조퇴"), total: mine.length,
+    };
+  });
+  return { start, end, rows, totals };
+}
+
+async function rpLoad() {
+  if (!isTeacher) return;
+  const start = $("rp-start").value;
+  const end = $("rp-end").value;
+  if (!start || !end || start > end) { toast("기간을 올바르게 골라 주세요"); return; }
+  try {
+    const { getDocs, query, collection, where } = fb.fs;
+    const [att, links] = await Promise.all([
+      getDocs(query(collection(fb.db, "classboard_attcheck"), where("date", ">=", start), where("date", "<=", end))),
+      getDocs(query(collection(fb.db, "classboard_signlink"), where("date", ">=", start), where("date", "<=", end))),
+    ]);
+    const attDocs = [];
+    att.forEach((d) => attDocs.push({ id: d.id, ...d.data() }));
+    const linkDocs = [];
+    links.forEach((d) => linkDocs.push({ id: d.id, ...d.data() }));
+    rpData = rpBuild(start, end, attDocs, linkDocs, roster);
+    rpRender();
+  } catch (e) {
+    console.error(e);
+    toast("기록을 불러오지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+function rpTables(data) {
+  const totals = `<table class="ac-table rp-table"><thead><tr><th>번호</th><th>이름</th><th>결석</th><th>지각</th><th>조퇴</th><th>합계</th></tr></thead><tbody>${data.totals.map((t) =>
+    `<tr><td>${t.no}</td><td>${escapeHtml(t.name)}</td><td>${t.absent}</td><td>${t.late}</td><td>${t.leave}</td><td><b>${t.total}</b></td></tr>`).join("")}</tbody></table>`;
+  const detail = data.rows.length
+    ? `<table class="ac-table rp-table"><thead><tr><th>날짜</th><th>교시</th><th>번호</th><th>이름</th><th>출결</th><th>학부모 서명</th><th>학생 서명</th></tr></thead><tbody>${data.rows.map((r) =>
+      `<tr><td>${r.date}</td><td>${r.period}교시</td><td>${r.no}</td><td>${escapeHtml(r.name)}</td><td>${r.status}</td>`
+      + `<td>${r.parent}${r.parentAt ? ` <span class="muted small">${escapeHtml(r.parentAt)}</span>` : ""}</td>`
+      + `<td>${r.student}${r.studentAt ? ` <span class="muted small">${escapeHtml(r.studentAt)}</span>` : ""}</td></tr>`).join("")}</tbody></table>`
+    : `<p class="muted small">이 기간에 미인정 출결 기록이 없어요.</p>`;
+  return { totals, detail };
+}
+
+function rpRender() {
+  if (!rpData) return;
+  const { totals, detail } = rpTables(rpData);
+  $("rp-content").innerHTML = `<p class="muted small">${rpData.start} ~ ${rpData.end} · 미인정 기록 ${rpData.rows.length}건</p>
+    <h4>학생별 누계</h4>${totals}<h4>기록 목록</h4>${detail}`;
+}
+
+// 엑셀에서 한글이 깨지지 않도록 BOM을 붙이고, 쉼표·따옴표가 있어도 깨지지 않게 따옴표로 감쌈
+function rpCsv(data) {
+  const esc = (x) => `"${String(x ?? "").replace(/"/g, '""')}"`;
+  const head = ["날짜", "교시", "번호", "이름", "출결", "학부모 서명", "학부모 서명 시각", "학생 서명", "학생 서명 시각"];
+  const lines = [head, ...data.rows.map((r) => [r.date, `${r.period}교시`, r.no, r.name, r.status, r.parent, r.parentAt, r.student, r.studentAt])];
+  return "\uFEFF" + lines.map((l) => l.map(esc).join(",")).join("\r\n");
+}
+
+function rpDownloadCsv() {
+  if (!rpData) { toast("먼저 기간을 불러와 주세요"); return; }
+  const blob = new Blob([rpCsv(rpData)], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `출결_${rpData.start}_${rpData.end}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function rpPrint() {
+  if (!rpData) { toast("먼저 기간을 불러와 주세요"); return; }
+  const { totals, detail } = rpTables(rpData);
+  $("print-area").innerHTML = `<h2>출결 기록 ${rpData.start} ~ ${rpData.end}</h2>
+    <h3>학생별 누계</h3>${totals}<h3>기록 목록</h3>${detail}`;
+  printArea();
+}
+
+// ---- 교사: 공지 확인 서명 현황 (학부모 한 명씩 링크 보내기) ----
+let cfNotice = null;  // {id, title, deadline}
+let cfLinks = {};     // 번호 -> {parent: 링크}
+let cfUnsub = null;
+
+function openConfirm(id) {
+  if (!isTeacher) return;
+  const n = notices.find((x) => x.id === id);
+  if (!n) return;
+  cfNotice = { id, title: n.title || "", deadline: n.deadline || "" };
+  cfLinks = {};
+  if (cfUnsub) cfUnsub();
+  const { onSnapshot, query, collection, where } = fb.fs;
+  cfUnsub = onSnapshot(
+    query(collection(fb.db, "classboard_signlink"), where("board", "==", BOARD_ID), where("noticeId", "==", id)),
+    (snap) => {
+      cfLinks = {};
+      snap.forEach((d) => {
+        const v = d.data();
+        if (roleOf(v) === "parent") keepBest(cfLinks, String(v.no), "parent", { id: d.id, ...v });
+      });
+      renderConfirm();
+    },
+    (err) => console.error("확인 서명 불러오기 실패", err));
+  $("confirm-modal").classList.remove("hidden");
+  renderConfirm();
+}
+
+function closeConfirm() {
+  $("confirm-modal").classList.add("hidden");
+  if (cfUnsub) cfUnsub();
+  cfUnsub = null;
+  cfNotice = null;
+  cfLinks = {};
+}
+
+// 공지 확인 링크: 열려 있는 것이 있으면 그 토큰, 없으면 새로 만듦
+async function cfLinkId(no) {
+  const cur = cfLinks[String(no)]?.parent;
+  if (linkIsOpen(cur)) return cur.id;
+  const s = roster.find((x) => String(x.no) === String(no));
+  if (!s || !cfNotice) return null;
+  const token = randomToken();
+  try {
+    await fb.fs.setDoc(signLinkDoc(token), noticeLinkData(s, cfNotice));
+    return token;
+  } catch (e) {
+    console.error(e);
+    toast("링크를 만들지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+    return null;
+  }
+}
+
+async function cfOpenLink(no) {
+  const token = await cfLinkId(no);
+  if (!token) return;
+  const s = roster.find((x) => String(x.no) === String(no));
+  await showLinkModal(token, {
+    no, role: "parent",
+    title: `✍️ ${no}번 ${s?.name || ""} · 학부모 확인 링크`,
+    desc: `이 링크는 ${no}번 학부모님께만 보내 주세요. 링크를 열면 공지를 읽고 이름을 적을 수 있어요.`,
+    link: cfLinks[String(no)]?.parent,
+  });
+}
+
+async function cfSend(no) {
+  const token = await cfLinkId(no);
+  if (!token || !cfNotice) return;
+  const s = roster.find((x) => String(x.no) === String(no));
+  await shareLink(signLinkUrl(token),
+    `[우리 반] 「${cfNotice.title}」 확인 서명 요청입니다 (${no}번 ${s?.name || ""} 학부모님). 링크를 열어 공지를 읽고 이름을 적어 주세요.`);
+}
+
+async function cfUnsign(no) {
+  const link = cfLinks[String(no)]?.parent;
+  if (!link?.img) return;
+  if (!confirm(`${no}번 학부모 확인 서명을 지울까요?\n지운 뒤에는 같은 링크로 다시 서명할 수 있어요.`)) return;
+  try {
+    await fb.fs.updateDoc(signLinkDoc(link.id), { img: fb.fs.deleteField(), signedAt: fb.fs.deleteField() });
+    toast("서명을 지웠습니다");
+  } catch (e) {
+    console.error(e);
+    toast("지우지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+// 링크가 없거나 기간이 지난 학생에게 한꺼번에 새 링크를 만듦
+async function cfBulk() {
+  if (!isTeacher || !cfNotice) return;
+  const targets = roster.filter((s) => !linkIsOpen(cfLinks[String(s.no)]?.parent));
+  if (!targets.length) { toast("새로 만들 링크가 없어요"); return; }
+  try {
+    const batch = fb.fs.writeBatch(fb.db);
+    targets.forEach((s) => batch.set(signLinkDoc(randomToken()), noticeLinkData(s, cfNotice)));
+    await batch.commit();
+    toast(`확인 링크 ${targets.length}개를 만들었습니다 🔗`);
+  } catch (e) {
+    console.error(e);
+    toast("링크를 만들지 못했습니다 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+// 아직 서명하지 않은 학생의 링크 주소를 한 번에 복사 (번호·이름 포함)
+async function cfCopyMissing() {
+  const lines = roster
+    .filter((s) => !cfLinks[String(s.no)]?.parent?.img && linkIsOpen(cfLinks[String(s.no)]?.parent))
+    .map((s) => `${s.no}번 ${s.name}: ${signLinkUrl(cfLinks[String(s.no)].parent.id)}`);
+  if (!lines.length) { toast("복사할 미서명 링크가 없어요 (먼저 🔗 확인 링크 전체 만들기)"); return; }
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    toast(`미서명 링크 ${lines.length}개를 복사했습니다 📋`);
+  } catch {
+    toast("복사가 막혀 있어요 — 화면에서 링크를 하나씩 복사해 주세요", 4000);
+  }
+}
+
+function renderConfirm() {
+  if (!cfNotice || $("confirm-modal").classList.contains("hidden")) return;
+  $("cf-title").textContent = `✍️ 확인 서명 · ${cfNotice.title}`;
+  const content = $("cf-content");
+  if (!roster.length) {
+    $("cf-summary").textContent = "";
+    content.innerHTML = `<div class="empty-state">등록된 명단이 없습니다.<br/><b>👥 명단 등록</b>을 먼저 해 주세요.</div>`;
+    return;
+  }
+  const signed = roster.filter((s) => cfLinks[String(s.no)]?.parent?.img).length;
+  $("cf-summary").textContent = `서명 ${signed}명 / 전체 ${roster.length}명${cfNotice.deadline ? ` · 마감 ${cfNotice.deadline}` : ""}`;
+  const rows = roster.map((s) => {
+    const no = String(s.no);
+    const link = cfLinks[no]?.parent;
+    let state;
+    if (link?.img) {
+      state = `<img class="ac-sig" src="${escapeHtml(link.img)}" alt="학부모 확인 서명" /> `
+        + `<button class="btn btn-ghost btn-sm" data-cf-unsign="${no}">지우기</button>`;
+    } else {
+      const label = linkIsOpen(link) ? "링크 보기" : link ? "새 링크 만들기" : "링크 만들기";
+      state = `<button class="btn btn-primary btn-sm" data-cf-link="${no}">🔗 ${label}</button> `
+        + `<button class="btn btn-ghost btn-sm" data-cf-send="${no}">📤 보내기</button>`
+        + (linkIsOpen(link) ? ` <span class="muted small">서명 대기</span>` : "");
+    }
+    return `<tr><td>${s.no}</td><td>${escapeHtml(s.name)}</td><td>${state}</td></tr>`;
+  }).join("");
+  content.innerHTML = `<div class="ac-wrap"><table class="ac-table">
+      <thead><tr><th>번호</th><th>이름</th><th>학부모 확인</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+}
+
+// ---- 서명 링크 창 (출결·공지 공통) ----
+async function showLinkModal(token, { no, role, title, desc, link }) {
+  linkModal = { token, no: String(no), role };
+  $("signlink-title").textContent = title;
+  $("signlink-desc").textContent = desc;
+  $("signlink-meta").textContent = linkMetaText(link);
+  $("signlink-url").value = signLinkUrl(token);
+  $("signlink-qr").innerHTML = "";
+  $("signlink-revoke").classList.toggle("hidden", !!link?.img);
+  $("signlink-modal").classList.remove("hidden");
+  try { await ensureQRLib(); } catch (e) { toast(e.message); return; }
+  new QRCode($("signlink-qr"), { text: signLinkUrl(token), width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+}
+
+async function openLinkModal(no, token, role = "parent") {
+  const s = roster.find((x) => String(x.no) === String(no));
+  const desc = role === "student"
+    ? "이 링크는 그 학생 본인에게만 보내 주세요. 링크를 연 학생은 자기 출결 상태와 서명만 볼 수 있어요."
+    : "이 링크는 그 학생의 학부모님께만 보내 주세요. 링크를 연 분은 자녀의 출결 기록과 서명만 볼 수 있어요.";
+  await showLinkModal(token, {
+    no, role,
+    title: `✍️ ${no}번 ${s?.name || ""} · ${roleLabel(role)} 서명 링크 · ${acLabel()}`,
+    desc,
+    link: acLinks[String(no)]?.[role],
+  });
+}
+
+// ---- 서명 링크로 들어온 화면: 출결 서명과 공지 확인 서명 ----
+function renderSignLink() {
+  const info = $("sl-info");
+  const msg = $("sl-msg");
+  const area = $("sl-sign-area");
+  const done = $("sl-signed");
+  const show = (el, on) => el.classList.toggle("hidden", !on);
+  const stop = (text) => {
+    info.innerHTML = "";
+    msg.innerHTML = text;
+    show(msg, true); show(area, false); show(done, false);
+  };
+  if (!slLoaded) { stop("불러오는 중…"); return; }
+  if (!slData) { stop(slErr || "이 서명 링크를 찾을 수 없어요.<br/>선생님께 새 링크를 받아 주세요."); return; }
+  if (!linkIsOpen(slData)) { stop("이 서명 링크는 기간이 지났어요.<br/>선생님께 새 링크를 받아 주세요."); return; }
+  const d = slData;
+  const role = roleOf(d);
+  if (d.kind === "notice") {
+    info.innerHTML = `<div class="sl-title">📢 ${escapeHtml(d.title || "공지")}</div>
+      <div class="sl-student">${escapeHtml(String(d.no))}번 ${escapeHtml(d.name || "")}</div>
+      <div class="sl-role">${roleLabel(role)} 확인 서명${d.deadline ? ` · 마감 ${escapeHtml(d.deadline)}` : ""}</div>`;
+    $("sl-sign-desc").textContent = "공지 내용을 확인하셨다면 손가락이나 마우스로 이름을 적어 주세요. 저장한 서명은 선생님 화면에 남습니다.";
+  } else {
+    const status = AC_STATUSES.includes(d.status) ? d.status : "";
+    info.innerHTML = `<div class="sl-title">${escapeHtml(dayLabel(d.date, d.period))}</div>
+      <div class="sl-student">${escapeHtml(String(d.no))}번 ${escapeHtml(d.name || "")}</div>
+      <div class="sl-role">${roleLabel(role)} 서명</div>
+      ${status ? `<span class="ac-badge ${AC_CLASS[status]}">${status}</span>` : ""}`;
+    if (!status) {
+      msg.textContent = "이 날짜·교시에는 미인정 출결 기록이 없어요. 서명하지 않으셔도 됩니다.";
+      show(msg, true); show(area, false); show(done, false);
+      return;
+    }
+    $("sl-sign-desc").textContent = "확인하셨다면 손가락이나 마우스로 이름을 적어 주세요. 저장한 서명은 선생님 화면에 남습니다.";
+  }
+  if (d.img) {
+    $("sl-sig-img").src = d.img;
+    show(msg, false); show(area, false); show(done, true);
+  } else {
+    show(msg, false); show(area, true); show(done, false);
+  }
+}
+
 function bindAttCheck() {
   $("ac-date").addEventListener("change", (e) => {
     acDate = e.target.value || todayStr();
@@ -2791,6 +3278,39 @@ function bindAttCheck() {
     if (linkBtn) return acLinkFor(linkBtn.dataset.link, linkBtn.dataset.role || "parent");
     const unsignBtn = e.target.closest("[data-unsign]");
     if (unsignBtn) acRemoveSign(unsignBtn.dataset.unsign, unsignBtn.dataset.role || "parent");
+  });
+
+  $("ac-extra").addEventListener("click", (e) => {
+    const share = e.target.closest("[data-share]");
+    if (share) return acSendLink(share.dataset.share, share.dataset.role || "parent");
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (act === "bulk") acBulkLinks();
+    else if (act === "qr") acPrintQr();
+    else if (act === "clean") acCleanExpired();
+  });
+
+  const [from, to] = rpMonthRange();
+  $("rp-start").value = from;
+  $("rp-end").value = to;
+  $("rp-month").addEventListener("click", () => {
+    [$("rp-start").value, $("rp-end").value] = rpMonthRange();
+  });
+  $("rp-load").addEventListener("click", rpLoad);
+  $("rp-csv").addEventListener("click", rpDownloadCsv);
+  $("rp-print").addEventListener("click", rpPrint);
+
+  $("cf-content").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.cfLink) return cfOpenLink(b.dataset.cfLink);
+    if (b.dataset.cfSend) return cfSend(b.dataset.cfSend);
+    if (b.dataset.cfUnsign) cfUnsign(b.dataset.cfUnsign);
+  });
+  $("cf-bulk").addEventListener("click", cfBulk);
+  $("cf-copy").addEventListener("click", cfCopyMissing);
+  $("cf-close").addEventListener("click", closeConfirm);
+  $("confirm-modal").addEventListener("click", (e) => {
+    if (e.target === $("confirm-modal")) closeConfirm();
   });
 
   $("signlink-close").addEventListener("click", closeLinkModal);
@@ -2975,6 +3495,12 @@ async function main() {
   initTabs();
   bindEvents();
   bindAttCheck();
+  // 오프라인 준비: 화면 파일을 저장해 두고, 인터넷이 끊겨도 저장된 공지·시간표를 읽을 수 있게 함
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch((e) => console.warn("오프라인 준비를 하지 못했습니다", e));
+  }
+  window.addEventListener("offline", () => toast("인터넷이 끊겼어요 — 저장해 둔 내용을 보여 드려요", 4000));
+  window.addEventListener("online", () => toast("인터넷에 다시 연결되었어요 ✅"));
   await loadCalendarData();   // 출결 화면의 휴일 표시에도 사용
   renderAttendance();
   try {
